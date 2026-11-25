@@ -195,11 +195,10 @@ export function createCustomPreset(
 /**
  * Exports all custom presets to a downloadable JSON file
  */
-export function exportPresetsToJson(presets: Preset[]): void {
+export function exportPresetsToJson(presets: Preset[]): boolean {
   const customPresets = presets.filter((p) => p.isCustom);
   if (customPresets.length === 0) {
-    alert('No custom presets available to export. Create a custom preset first!');
-    return;
+    return false;
   }
 
   const exportData = {
@@ -220,6 +219,7 @@ export function exportPresetsToJson(presets: Preset[]): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+  return true;
 }
 
 /**

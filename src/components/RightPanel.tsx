@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { BatchProgress, FrameTemplate, UserPhoto, ExportNamingSettings } from '../types';
 import { formatDurationSeconds, formatStopwatch, formatSpeed } from '../utils/format';
-import { isRawFile } from '../utils/rawHelper';
+import { isSupportedImageFile } from '../utils/heicHelper';
 
 interface RightPanelProps {
   frames: FrameTemplate[];
@@ -51,6 +51,9 @@ interface RightPanelProps {
   namingSettings?: ExportNamingSettings;
   onChangeNamingSettings?: (newSettings: ExportNamingSettings) => void;
   onExportSinglePhoto?: (photoIndex: number, customName?: string) => Promise<void>;
+  onNotify?: (message: string) => void;
+  isUploadingPhotos?: boolean;
+  uploadError?: string | null;
 }
 
 export const RightPanel: React.FC<RightPanelProps> = ({
@@ -78,6 +81,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   namingSettings,
   onChangeNamingSettings,
   onExportSinglePhoto,
+  onNotify,
+  isUploadingPhotos = false,
+  uploadError = null,
 }) => {
   const frameInputRef = useRef<HTMLInputElement>(null);
   const photosInputRef = useRef<HTMLInputElement>(null);
@@ -113,12 +119,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     const files = e.dataTransfer.files;
     if (files && files.length > 0) {
       const file = files[0];
-      const isHeic = file.name.toLowerCase().endsWith('.heic') || file.name.toLowerCase().endsWith('.heif');
-      const isRaw = isRawFile(file);
-      if (file.type.startsWith('image/') || isHeic || isRaw) {
+      if (isSupportedImageFile(file)) {
         onCustomFrameUpload(file);
       } else {
-        alert('Please upload an image frame template (PNG, JPG, WebP, HEIC, or RAW).');
+        onNotify?.('Please upload an image frame template (PNG, JPG, WebP, HEIC, or RAW).');
       }
     }
   };
@@ -126,14 +130,26 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const handlePhotosDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingPhotos(false);
-    const files = e.dataTransfer.files;
-    if (files && files.length > 0) {
-      if (photos.length + files.length > maxPhotos) {
-        setLimitWarning(`Maximum batch limit is ${maxPhotos} photos! Trimming extra files.`);
-        setTimeout(() => setLimitWarning(null), 5000);
-      }
-      onUploadPhotos(files);
+    const rawFiles: File[] = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (rawFiles.length === 0) return;
+
+    const validFiles = rawFiles.filter((f) => isSupportedImageFile(f));
+    const skippedCount = rawFiles.length - validFiles.length;
+
+    if (validFiles.length === 0) {
+      onNotify?.('No supported image files found in drop (PNG, JPG, WebP, HEIC, or Camera RAW).');
+      return;
     }
+
+    if (skippedCount > 0) {
+      onNotify?.(`Skipped ${skippedCount} unsupported non-image file(s).`);
+    }
+
+    if (photos.length + validFiles.length > maxPhotos) {
+      setLimitWarning(`Maximum batch limit is ${maxPhotos} photos! Trimming extra files.`);
+      setTimeout(() => setLimitWarning(null), 5000);
+    }
+    onUploadPhotos(validFiles);
   };
 
   const percent =
@@ -142,7 +158,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       : 0;
 
   return (
-    <div className="w-full lg:w-80 xl:w-96 bg-[#111115] border-l border-[#22222a] flex flex-col h-full overflow-hidden select-none">
+    <div className="w-full lg:w-80 xl:w-96 bg-[#111115] border-t lg:border-t-0 lg:border-l border-[#22222a] flex flex-col lg:h-full lg:overflow-hidden shrink-0 select-none">
       {/* Scrollable Container for Zone A and Zone B */}
       <div className="flex-1 overflow-y-auto p-4 space-y-6 custom-scrollbar">
         {/* ZONE A: PNG Frame Template Selector */}
@@ -223,7 +239,13 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               type="file"
               accept="image/png, image/jpeg, image/webp, image/heic, image/heif, .heic, .heif, .cr2, .cr3, .crw, .nef, .nrw, .arw, .srf, .sr2, .raf, .rw2, .orf, .pef, .ptx, .dng, .rwl, .raw, .srw"
               className="hidden"
-              onChange={(e) => e.target.files?.[0] && onCustomFrameUpload(e.target.files[0])}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) {
+                  onCustomFrameUpload(file);
+                }
+              }}
             />
             <div className="flex flex-col items-center gap-1.5">
               <Upload className="w-5 h-5 text-indigo-400" />
@@ -339,12 +361,22 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               multiple
               accept="image/*, .heic, .heif, image/heic, image/heif, .cr2, .cr3, .crw, .nef, .nrw, .arw, .srf, .sr2, .raf, .rw2, .orf, .pef, .ptx, .dng, .rwl, .raw, .srw"
               className="hidden"
-              onChange={(e) => e.target.files && onUploadPhotos(e.target.files)}
+              onChange={(e) => {
+                const selected = e.target.files ? Array.from(e.target.files) : [];
+                e.target.value = '';
+                if (selected.length > 0) {
+                  onUploadPhotos(selected);
+                }
+              }}
             />
             <div className="flex flex-col items-center gap-1.5">
-              <Plus className="w-6 h-6 text-indigo-400" />
+              {isUploadingPhotos ? (
+                <Sparkles className="w-6 h-6 text-indigo-400 animate-spin" />
+              ) : (
+                <Plus className="w-6 h-6 text-indigo-400" />
+              )}
               <span className="text-xs font-semibold text-zinc-200">
-                Drag &amp; Drop Photos or Click
+                {isUploadingPhotos ? 'Reading & Converting Photos...' : 'Drag & Drop Photos or Click'}
               </span>
               <span className="text-[10px] text-zinc-400">
                 Upload up to 150 photos (JPG, PNG, HEIC, &amp; Camera RAW)
@@ -354,6 +386,14 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Upload Error Banner */}
+          {uploadError && (
+            <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs p-2.5 rounded-lg flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{uploadError}</span>
+            </div>
+          )}
 
           {/* Limit Warning Alert */}
           {limitWarning && (
@@ -473,6 +513,14 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                         {photo.status === 'completed' && (
                           <span className="text-[10px] bg-emerald-500/20 text-emerald-400 font-semibold px-2 py-0.5 rounded-full flex items-center gap-1">
                             <CheckCircle2 className="w-3 h-3" /> Done
+                          </span>
+                        )}
+                        {photo.status === 'error' && (
+                          <span
+                            className="text-[10px] bg-rose-500/20 text-rose-300 font-semibold px-2 py-0.5 rounded-full flex items-center gap-1 border border-rose-500/30"
+                            title={photo.errorMessage || 'Failed to frame this photo'}
+                          >
+                            <AlertCircle className="w-3 h-3" /> Error
                           </span>
                         )}
                         {photo.status === 'processing' && (
@@ -717,11 +765,18 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           {/* Start Batch Button */}
           <button
             onClick={onStartBatch}
-            disabled={photos.length === 0 || isProcessing}
+            disabled={!selectedFrame || photos.length === 0 || isProcessing}
             className="w-full py-3.5 px-4 rounded-xl font-bold text-xs uppercase tracking-wider text-white bg-gradient-to-r from-indigo-600 via-indigo-500 to-violet-600 hover:from-indigo-500 hover:to-violet-500 shadow-lg shadow-indigo-950/60 transition flex items-center justify-center gap-2 disabled:opacity-40 disabled:shadow-none"
+            title={!selectedFrame ? 'Select or upload a frame template in Zone A first' : 'Start batch framing all queued photos'}
           >
             <Play className="w-4 h-4 fill-white" />
-            <span>{isProcessing ? 'Framing Photos...' : `Start Batch Framing (${photos.length})`}</span>
+            <span>
+              {isProcessing
+                ? 'Framing Photos...'
+                : !selectedFrame
+                  ? 'Select a Frame First'
+                  : `Start Batch Framing (${photos.length})`}
+            </span>
           </button>
 
           {/* Download ZIP Button */}

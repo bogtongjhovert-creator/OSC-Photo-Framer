@@ -4,7 +4,7 @@ import { EditSettings, HoleBoundingBox, UserPhoto, ExportNamingSettings } from '
 /**
  * Automatically detects the bounding box (x, y, width, height) of the cutout
  * window in a frame image.
- * 
+ *
  * Supports:
  * 1. Enclosed transparent inner windows (distinguishing inner photo cutout from outer transparent margins/corners).
  * 2. Overlay / banner frames with open transparent background.
@@ -24,10 +24,10 @@ export async function detectTransparentHole(
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
-      const w = img.naturalWidth || img.width;
-      const h = img.naturalHeight || img.height;
+      const origW = img.naturalWidth || img.width;
+      const origH = img.naturalHeight || img.height;
 
-      if (!w || !h) {
+      if (!origW || !origH) {
         resolve({
           hole: { x: 100, y: 100, width: 1000, height: 700 },
           canvasWidth: 1200,
@@ -36,6 +36,21 @@ export async function detectTransparentHole(
         });
         return;
       }
+
+      // Downscale scan canvas for huge frames (>1600px) to avoid memory spikes/UI freezes
+      const maxScanDim = 1600;
+      const scanScale = Math.min(1, maxScanDim / Math.max(origW, origH));
+      const w = Math.max(1, Math.round(origW * scanScale));
+      const h = Math.max(1, Math.round(origH * scanScale));
+      const invScaleX = origW / w;
+      const invScaleY = origH / h;
+
+      const scaleHoleBack = (hx: number, hy: number, hw: number, hh: number): HoleBoundingBox => ({
+        x: Math.round(hx * invScaleX),
+        y: Math.round(hy * invScaleY),
+        width: Math.max(1, Math.round(hw * invScaleX)),
+        height: Math.max(1, Math.round(hh * invScaleY)),
+      });
 
       const canvas = document.createElement('canvas');
       canvas.width = w;
@@ -47,7 +62,7 @@ export async function detectTransparentHole(
         return;
       }
 
-      ctx.drawImage(img, 0, 0);
+      ctx.drawImage(img, 0, 0, w, h);
       const imgData = ctx.getImageData(0, 0, w, h);
       const data = imgData.data;
 
@@ -63,74 +78,76 @@ export async function detectTransparentHole(
         }
       }
 
+      let allMinX = w;
+      let allMinY = h;
+      let allMaxX = -1;
+      let allMaxY = -1;
+
       // Case 1: Frame has transparent pixels
       if (transparentCount > 100) {
-        // Run boundary flood-fill to identify outer transparent pixels (margins, rounded frame corners)
+        // Run boundary flood-fill with fixed Int32Array queue to identify outer transparent pixels
         const isBorderTrans = new Uint8Array(totalPixels);
-        const queue: number[] = [];
+        const queue = new Int32Array(totalPixels);
+        let tail = 0;
 
-        // Top and bottom borders
         for (let x = 0; x < w; x++) {
           const topIdx = x;
-          if (isTrans[topIdx]) {
+          if (isTrans[topIdx] && !isBorderTrans[topIdx]) {
             isBorderTrans[topIdx] = 1;
-            queue.push(topIdx);
+            queue[tail++] = topIdx;
           }
           const btmIdx = (h - 1) * w + x;
           if (isTrans[btmIdx] && !isBorderTrans[btmIdx]) {
             isBorderTrans[btmIdx] = 1;
-            queue.push(btmIdx);
+            queue[tail++] = btmIdx;
           }
         }
 
-        // Left and right borders
         for (let y = 0; y < h; y++) {
           const leftIdx = y * w;
           if (isTrans[leftIdx] && !isBorderTrans[leftIdx]) {
             isBorderTrans[leftIdx] = 1;
-            queue.push(leftIdx);
+            queue[tail++] = leftIdx;
           }
           const rightIdx = y * w + (w - 1);
           if (isTrans[rightIdx] && !isBorderTrans[rightIdx]) {
             isBorderTrans[rightIdx] = 1;
-            queue.push(rightIdx);
+            queue[tail++] = rightIdx;
           }
         }
 
-        // BFS flood fill from border transparent pixels
         let head = 0;
-        while (head < queue.length) {
+        while (head < tail) {
           const curr = queue[head++];
           const cy = Math.floor(curr / w);
-          const cx = curr % w;
+          const cx = curr - cy * w;
 
-          // 4-neighborhood
           if (cx > 0) {
             const left = curr - 1;
             if (isTrans[left] && !isBorderTrans[left]) {
               isBorderTrans[left] = 1;
-              queue.push(left);
+              queue[tail++] = left;
             }
           }
           if (cx < w - 1) {
             const right = curr + 1;
             if (isTrans[right] && !isBorderTrans[right]) {
               isBorderTrans[right] = 1;
-              queue.push(right);
+              queue[tail++] = right;
             }
           }
           if (cy > 0) {
             const up = curr - w;
             if (isTrans[up] && !isBorderTrans[up]) {
               isBorderTrans[up] = 1;
-              queue.push(up);
+              queue[tail++] = up;
             }
           }
           if (cy < h - 1) {
             const down = curr + w;
             if (isTrans[down] && !isBorderTrans[down]) {
               isBorderTrans[down] = 1;
-              queue.push(down);
+              queue[tail++] = down;
             }
           }
         }
@@ -143,77 +160,65 @@ export async function detectTransparentHole(
         let innerCount = 0;
 
         for (let y = 0; y < h; y++) {
+          const rowOffset = y * w;
           for (let x = 0; x < w; x++) {
-            const idx = y * w + x;
-            if (isTrans[idx] && !isBorderTrans[idx]) {
-              innerCount++;
-              if (x < innerMinX) innerMinX = x;
-              if (x > innerMaxX) innerMaxX = x;
-              if (y < innerMinY) innerMinY = y;
-              if (y > innerMaxY) innerMaxY = y;
-            }
-          }
-        }
-
-        // If enclosed inner cutout found (> 0.1% of pixels or > 150px)
-        if (innerCount > Math.max(150, Math.round(totalPixels * 0.001)) && innerMaxX > innerMinX && innerMaxY > innerMinY) {
-          resolve({
-            hole: {
-              x: innerMinX,
-              y: innerMinY,
-              width: innerMaxX - innerMinX + 1,
-              height: innerMaxY - innerMinY + 1,
-            },
-            canvasWidth: w,
-            canvasHeight: h,
-            detected: true,
-          });
-          return;
-        }
-
-        // Otherwise (open overlay frame or transparent canvas with corner badges like Panpacific)
-        let allMinX = w;
-        let allMinY = h;
-        let allMaxX = -1;
-        let allMaxY = -1;
-
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const idx = y * w + x;
+            const idx = rowOffset + x;
             if (isTrans[idx]) {
               if (x < allMinX) allMinX = x;
               if (x > allMaxX) allMaxX = x;
               if (y < allMinY) allMinY = y;
               if (y > allMaxY) allMaxY = y;
+
+              if (!isBorderTrans[idx]) {
+                innerCount++;
+                if (x < innerMinX) innerMinX = x;
+                if (x > innerMaxX) innerMaxX = x;
+                if (y < innerMinY) innerMinY = y;
+                if (y > innerMaxY) innerMaxY = y;
+              }
             }
           }
         }
 
-        if (allMaxX > allMinX && allMaxY > allMinY) {
+        // If enclosed inner cutout found (> 0.4% of pixels or > 400px)
+        if (
+          innerCount > Math.max(400, Math.round(totalPixels * 0.004)) &&
+          innerMaxX > innerMinX + 20 &&
+          innerMaxY > innerMinY + 20
+        ) {
+          canvas.width = 1;
+          canvas.height = 1;
           resolve({
-            hole: {
-              x: allMinX,
-              y: allMinY,
-              width: allMaxX - allMinX + 1,
-              height: allMaxY - allMinY + 1,
-            },
-            canvasWidth: w,
-            canvasHeight: h,
+            hole: scaleHoleBack(innerMinX, innerMinY, innerMaxX - innerMinX + 1, innerMaxY - innerMinY + 1),
+            canvasWidth: origW,
+            canvasHeight: origH,
+            detected: true,
+          });
+          return;
+        }
+
+        // If >25% of image is transparent and touches outer edges, it's an open overlay frame (like Panpacific)
+        if (transparentCount / totalPixels >= 0.25 && allMaxX > allMinX && allMaxY > allMinY) {
+          canvas.width = 1;
+          canvas.height = 1;
+          resolve({
+            hole: scaleHoleBack(allMinX, allMinY, allMaxX - allMinX + 1, allMaxY - allMinY + 1),
+            canvasWidth: origW,
+            canvasHeight: origH,
             detected: true,
           });
           return;
         }
       }
 
-      // Case 2: No transparent pixels (Opaque frame like JPG or solid PNG)
-      // Check for solid white (r,g,b > 240) or chroma-green cutout rectangle in center region
+      // Case 2: Opaque frame (or opaque interior with small transparent outer corners)
+      // Scan interior for solid white / near-white / chroma-green cutout rectangle
       let solidMinX = w;
       let solidMinY = h;
       let solidMaxX = -1;
       let solidMaxY = -1;
       let solidCount = 0;
 
-      // Scan middle 80%
       const startX = Math.round(w * 0.05);
       const endX = Math.round(w * 0.95);
       const startY = Math.round(h * 0.05);
@@ -222,12 +227,13 @@ export async function detectTransparentHole(
       for (let y = startY; y < endY; y += 2) {
         for (let x = startX; x < endX; x += 2) {
           const idx = (y * w + x) * 4;
+          const a = data[idx + 3];
+          if (a < alphaThreshold) continue;
           const r = data[idx];
           const g = data[idx + 1];
           const b = data[idx + 2];
 
-          // Near white box OR chroma key green box
-          const isNearWhite = r > 242 && g > 242 && b > 242;
+          const isNearWhite = r > 238 && g > 238 && b > 238;
           const isChromaGreen = g > 210 && r < 70 && b < 70;
 
           if (isNearWhite || isChromaGreen) {
@@ -240,34 +246,45 @@ export async function detectTransparentHole(
         }
       }
 
-      // If solid cutout box was detected (> 5% of pixels)
-      if (solidCount > Math.round((endX - startX) * (endY - startY) * 0.05) && solidMaxX > solidMinX + 50 && solidMaxY > solidMinY + 50) {
+      const sampledPixels = Math.max(1, Math.floor((endX - startX) / 2) * Math.floor((endY - startY) / 2));
+      if (solidCount > Math.round(sampledPixels * 0.05) && solidMaxX > solidMinX + 30 && solidMaxY > solidMinY + 30) {
+        canvas.width = 1;
+        canvas.height = 1;
         resolve({
-          hole: {
-            x: solidMinX,
-            y: solidMinY,
-            width: solidMaxX - solidMinX + 1,
-            height: solidMaxY - solidMinY + 1,
-          },
-          canvasWidth: w,
-          canvasHeight: h,
+          hole: scaleHoleBack(solidMinX, solidMinY, solidMaxX - solidMinX + 1, solidMaxY - solidMinY + 1),
+          canvasWidth: origW,
+          canvasHeight: origH,
           detected: true,
           hasSolidCutout: true,
         });
         return;
       }
 
-      // Fallback default hole in center if no transparent or solid window
+      // If it had >100 transparent pixels (e.g. a very heavy overlay banner) and no solid white center, use transparent bounds
+      if (transparentCount > 100 && allMaxX > allMinX && allMaxY > allMinY) {
+        canvas.width = 1;
+        canvas.height = 1;
+        resolve({
+          hole: scaleHoleBack(allMinX, allMinY, allMaxX - allMinX + 1, allMaxY - allMinY + 1),
+          canvasWidth: origW,
+          canvasHeight: origH,
+          detected: true,
+        });
+        return;
+      }
+
+      canvas.width = 1;
+      canvas.height = 1;
       const fallback = {
-        x: Math.round(w * 0.08),
-        y: Math.round(h * 0.08),
-        width: Math.round(w * 0.84),
-        height: Math.round(h * 0.84),
+        x: Math.round(origW * 0.08),
+        y: Math.round(origH * 0.08),
+        width: Math.max(1, Math.round(origW * 0.84)),
+        height: Math.max(1, Math.round(origH * 0.84)),
       };
       resolve({
         hole: fallback,
-        canvasWidth: w,
-        canvasHeight: h,
+        canvasWidth: origW,
+        canvasHeight: origH,
         detected: false,
         hasSolidCutout: true,
       });
@@ -280,7 +297,7 @@ export async function detectTransparentHole(
 
 /**
  * Applies Lightroom adjustment parameters (Exposure, Contrast, Saturation, Sharpness, Temperature)
- * to a source HTMLCanvasElement or Image.
+ * to a CanvasRenderingContext2D.
  */
 export function applyLightroomAdjustments(
   sourceCtx: CanvasRenderingContext2D,
@@ -290,7 +307,6 @@ export function applyLightroomAdjustments(
 ) {
   const { exposure, contrast, saturation, sharpness, temperature } = settings;
 
-  // If no adjustments are made, return early for max performance
   if (
     exposure === 0 &&
     contrast === 0 &&
@@ -301,74 +317,65 @@ export function applyLightroomAdjustments(
     return;
   }
 
-  const imgData = sourceCtx.getImageData(0, 0, width, height);
-  const data = imgData.data;
+  if (exposure !== 0 || contrast !== 0 || saturation !== 0 || temperature !== 0) {
+    const imgData = sourceCtx.getImageData(0, 0, width, height);
+    const data = imgData.data;
 
-  // Pre-calculate factor constants
-  // Exposure: -100 to +100 -> multiplier from 0.2 to 2.2
-  const expFactor = Math.pow(2, (exposure / 100) * 1.5);
+    const expFactor = Math.pow(2, (exposure / 100) * 1.5);
+    const contrastFactor = (259 * (contrast + 255)) / (255 * (259 - contrast));
+    const satFactor = (saturation + 100) / 100;
+    const tempShiftR = temperature > 0 ? (temperature / 100) * 35 : 0;
+    const tempShiftB = temperature < 0 ? (Math.abs(temperature) / 100) * 35 : 0;
 
-  // Contrast: -100 to +100 -> contrast factor (-255 to 255)
-  const contrastFactor = (259 * (contrast + 255)) / (255 * (259 - contrast));
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] === 0) continue; // Skip fully transparent pixels
 
-  // Saturation: -100 to +100 -> factor
-  const satFactor = (saturation + 100) / 100;
+      let r = data[i];
+      let g = data[i + 1];
+      let b = data[i + 2];
 
-  // Temperature: Shift blue/red ratio
-  // Temp > 0 -> Warm (more Red, less Blue)
-  // Temp < 0 -> Cool (more Blue, less Red)
-  const tempShiftR = temperature > 0 ? (temperature / 100) * 35 : 0;
-  const tempShiftB = temperature < 0 ? (Math.abs(temperature) / 100) * 35 : 0;
+      if (exposure !== 0) {
+        r *= expFactor;
+        g *= expFactor;
+        b *= expFactor;
+      }
 
-  for (let i = 0; i < data.length; i += 4) {
-    let r = data[i];
-    let g = data[i + 1];
-    let b = data[i + 2];
+      if (contrast !== 0) {
+        r = contrastFactor * (r - 128) + 128;
+        g = contrastFactor * (g - 128) + 128;
+        b = contrastFactor * (b - 128) + 128;
+      }
 
-    // 1. Exposure
-    if (exposure !== 0) {
-      r *= expFactor;
-      g *= expFactor;
-      b *= expFactor;
+      if (saturation !== 0) {
+        const gray = 0.299 * r + 0.587 * g + 0.114 * b;
+        r = gray + satFactor * (r - gray);
+        g = gray + satFactor * (g - gray);
+        b = gray + satFactor * (b - gray);
+      }
+
+      if (temperature !== 0) {
+        r += tempShiftR;
+        b += tempShiftB;
+      }
+
+      data[i] = r < 0 ? 0 : r > 255 ? 255 : r;
+      data[i + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+      data[i + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
     }
 
-    // 2. Contrast
-    if (contrast !== 0) {
-      r = contrastFactor * (r - 128) + 128;
-      g = contrastFactor * (g - 128) + 128;
-      b = contrastFactor * (b - 128) + 128;
-    }
-
-    // 3. Saturation (Luminance weighting 0.299R + 0.587G + 0.114B)
-    if (saturation !== 0) {
-      const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-      r = gray + satFactor * (r - gray);
-      g = gray + satFactor * (g - gray);
-      b = gray + satFactor * (b - gray);
-    }
-
-    // 4. Temperature Shift
-    if (temperature !== 0) {
-      r += tempShiftR;
-      b += tempShiftB;
-    }
-
-    // Clamp values 0 to 255
-    data[i] = Math.min(255, Math.max(0, r));
-    data[i + 1] = Math.min(255, Math.max(0, g));
-    data[i + 2] = Math.min(255, Math.max(0, b));
+    sourceCtx.putImageData(imgData, 0, 0);
   }
 
-  sourceCtx.putImageData(imgData, 0, 0);
-
-  // 5. Sharpness (Convolution Unsharp Mask if > 0)
+  // Sharpness (> 0: crisp unsharp mask; < 0: smooth/soften blur)
   if (sharpness > 0) {
     applySharpnessFilter(sourceCtx, width, height, sharpness / 100);
+  } else if (sharpness < 0) {
+    applySmoothFilter(sourceCtx, width, height, Math.abs(sharpness) / 100);
   }
 }
 
 /**
- * Fast 3x3 Sharpening Convolution Filter
+ * Fast 3x3 Sharpening Convolution Filter (preserves border pixels)
  */
 function applySharpnessFilter(
   ctx: CanvasRenderingContext2D,
@@ -376,36 +383,37 @@ function applySharpnessFilter(
   height: number,
   amount: number
 ) {
+  if (width < 3 || height < 3) return;
   const imgData = ctx.getImageData(0, 0, width, height);
   const src = imgData.data;
   const output = ctx.createImageData(width, height);
   const dst = output.data;
 
-  // Sharpen matrix kernel
+  // Copy original pixels first so border pixels remain intact
+  dst.set(src);
+
   const k = amount * 0.8;
-  const kernel = [
-    0, -k, 0,
-    -k, 1 + 4 * k, -k,
-    0, -k, 0,
-  ];
+  const center = 1 + 4 * k;
+  const rowStride = width * 4;
 
   for (let y = 1; y < height - 1; y++) {
     for (let x = 1; x < width - 1; x++) {
-      const dstIndex = (y * width + x) * 4;
+      const idx = y * rowStride + x * 4;
+      const a = src[idx + 3];
+      if (a === 0) continue;
+
+      const top = idx - rowStride;
+      const bottom = idx + rowStride;
+      const left = idx - 4;
+      const right = idx + 4;
 
       for (let c = 0; c < 3; c++) {
-        let val = 0;
-        let kIdx = 0;
-
-        for (let ky = -1; ky <= 1; ky++) {
-          for (let kx = -1; kx <= 1; kx++) {
-            const srcIdx = ((y + ky) * width + (x + kx)) * 4 + c;
-            val += src[srcIdx] * kernel[kIdx++];
-          }
-        }
-        dst[dstIndex + c] = Math.min(255, Math.max(0, val));
+        const val =
+          src[idx + c] * center -
+          k * (src[top + c] + src[bottom + c] + src[left + c] + src[right + c]);
+        dst[idx + c] = val < 0 ? 0 : val > 255 ? 255 : val;
       }
-      dst[dstIndex + 3] = src[dstIndex + 3]; // Alpha
+      dst[idx + 3] = a;
     }
   }
 
@@ -413,11 +421,76 @@ function applySharpnessFilter(
 }
 
 /**
+ * Fast 3x3 Gaussian Soften / Smooth Filter (used when sharpness < 0)
+ */
+function applySmoothFilter(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  amount: number
+) {
+  if (width < 3 || height < 3) return;
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const src = imgData.data;
+  const output = ctx.createImageData(width, height);
+  const dst = output.data;
+
+  dst.set(src);
+
+  const rowStride = width * 4;
+  const blend = Math.min(1, Math.max(0, amount));
+  const invBlend = 1 - blend;
+
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = y * rowStride + x * 4;
+      const a = src[idx + 3];
+      if (a === 0) continue;
+
+      const top = idx - rowStride;
+      const bottom = idx + rowStride;
+
+      for (let c = 0; c < 3; c++) {
+        const blurred =
+          (src[top - 4 + c] +
+            src[top + c] * 2 +
+            src[top + 4 + c] +
+            src[idx - 4 + c] * 2 +
+            src[idx + c] * 4 +
+            src[idx + 4 + c] * 2 +
+            src[bottom - 4 + c] +
+            src[bottom + c] * 2 +
+            src[bottom + 4 + c]) /
+          16;
+        const val = src[idx + c] * invBlend + blurred * blend;
+        dst[idx + c] = val < 0 ? 0 : val > 255 ? 255 : val;
+      }
+      dst[idx + 3] = a;
+    }
+  }
+
+  ctx.putImageData(output, 0, 0);
+}
+
+/**
+ * Loads an HTMLImageElement from URL/DataURL.
+ */
+export function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = (err) => reject(err || new Error('Failed to load image'));
+    img.src = src;
+  });
+}
+
+/**
  * Composite a single user photo inside the frame's transparent window.
- * Returns a high quality HTMLCanvasElement.
+ * Accepts either a photo Data URL string or an already-loaded HTMLImageElement for high-FPS interaction.
  */
 export async function renderFramedPhotoCanvas(
-  photoDataUrl: string,
+  photoSource: string | HTMLImageElement,
   templateImg: HTMLImageElement,
   hole: HoleBoundingBox,
   settings: EditSettings,
@@ -425,143 +498,149 @@ export async function renderFramedPhotoCanvas(
   outputHeight?: number,
   hasSolidCutout?: boolean
 ): Promise<HTMLCanvasElement> {
-  return new Promise((resolve, reject) => {
-    const photoImg = new Image();
-    photoImg.crossOrigin = 'anonymous';
+  const photoImg =
+    typeof photoSource === 'string' ? await loadImageElement(photoSource) : photoSource;
 
-    photoImg.onload = () => {
-      const naturalW = templateImg.naturalWidth || templateImg.width || 1200;
-      const naturalH = templateImg.naturalHeight || templateImg.height || 900;
-      const canvasW = outputWidth || naturalW;
-      const canvasH = outputHeight || naturalH;
+  const naturalW = templateImg.naturalWidth || templateImg.width || 1200;
+  const naturalH = templateImg.naturalHeight || templateImg.height || 900;
+  const canvasW = Math.max(1, outputWidth || naturalW);
+  const canvasH = Math.max(1, outputHeight || naturalH);
 
-      const canvas = document.createElement('canvas');
-      canvas.width = canvasW;
-      canvas.height = canvasH;
-      const ctx = canvas.getContext('2d');
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasW;
+  canvas.height = canvasH;
+  const ctx = canvas.getContext('2d');
 
-      if (!ctx) {
-        reject(new Error('Canvas context not available'));
-        return;
-      }
+  if (!ctx) {
+    throw new Error('Canvas context not available');
+  }
 
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
-      // Scale factor if template image was resized
-      const scaleX = canvasW / naturalW;
-      const scaleY = canvasH / naturalH;
+  const scaleX = canvasW / naturalW;
+  const scaleY = canvasH / naturalH;
 
-      const holeX = Math.round(hole.x * scaleX);
-      const holeY = Math.round(hole.y * scaleY);
-      const holeW = Math.max(1, Math.round(hole.width * scaleX));
-      const holeH = Math.max(1, Math.round(hole.height * scaleY));
+  const holeX = Math.round(hole.x * scaleX);
+  const holeY = Math.round(hole.y * scaleY);
+  const holeW = Math.max(1, Math.round(hole.width * scaleX));
+  const holeH = Math.max(1, Math.round(hole.height * scaleY));
 
-      // 1. Prepare temporary photo canvas for ImageOps.fit() / cover scaling inside cutout hole
-      const photoCanvas = document.createElement('canvas');
-      photoCanvas.width = holeW;
-      photoCanvas.height = holeH;
-      const photoCtx = photoCanvas.getContext('2d');
+  const photoCanvas = document.createElement('canvas');
+  photoCanvas.width = holeW;
+  photoCanvas.height = holeH;
+  const photoCtx = photoCanvas.getContext('2d');
 
-      if (photoCtx) {
-        photoCtx.imageSmoothingEnabled = true;
-        photoCtx.imageSmoothingQuality = 'high';
+  if (photoCtx) {
+    photoCtx.imageSmoothingEnabled = true;
+    photoCtx.imageSmoothingQuality = 'high';
 
-        // Calculate ImageOps.fit / Object-Fit Cover
-        const srcW = photoImg.naturalWidth || photoImg.width;
-        const srcH = photoImg.naturalHeight || photoImg.height;
+    const srcW = Math.max(1, photoImg.naturalWidth || photoImg.width);
+    const srcH = Math.max(1, photoImg.naturalHeight || photoImg.height);
 
-        const photoAspect = srcW / srcH;
-        const holeAspect = holeW / holeH;
+    const photoAspect = srcW / srcH;
+    const holeAspect = holeW / holeH;
 
-        let renderW = holeW;
-        let renderH = holeH;
+    let renderW = holeW;
+    let renderH = holeH;
 
-        if (settings.fitMode === 'cover') {
-          // Cover: Fill entire hole without empty gaps
-          if (photoAspect > holeAspect) {
-            renderH = holeH;
-            renderW = holeH * photoAspect;
-          } else {
-            renderW = holeW;
-            renderH = holeW / photoAspect;
-          }
-        } else if (settings.fitMode === 'contain') {
-          // Contain: Fit entire photo within hole bounds
-          if (photoAspect > holeAspect) {
-            renderW = holeW;
-            renderH = holeW / photoAspect;
-          } else {
-            renderH = holeH;
-            renderW = holeH * photoAspect;
-          }
-        } else {
-          // Fill: Exact fit to hole dimensions
-          renderW = holeW;
-          renderH = holeH;
-        }
-
-        // Apply scale zoom and offset shift
-        const scaleMultiplier = typeof settings.scale === 'number' && !isNaN(settings.scale) ? settings.scale : 1.0;
-        renderW *= scaleMultiplier;
-        renderH *= scaleMultiplier;
-
-        const userOffsetX = typeof settings.offsetX === 'number' && !isNaN(settings.offsetX) ? settings.offsetX : 0;
-        const userOffsetY = typeof settings.offsetY === 'number' && !isNaN(settings.offsetY) ? settings.offsetY : 0;
-
-        const renderX = (holeW - renderW) / 2 + userOffsetX;
-        const renderY = (holeH - renderH) / 2 + userOffsetY;
-
-        // Draw photo onto photo canvas
-        photoCtx.drawImage(photoImg, renderX, renderY, renderW, renderH);
-
-        // Apply Lightroom Adjustments
-        applyLightroomAdjustments(photoCtx, holeW, holeH, settings);
-
-        // Handle Corner Radius clipping on window cutout if specified
-        if (settings.cornerRadius > 0) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.roundRect(holeX, holeY, holeW, holeH, settings.cornerRadius);
-          ctx.clip();
-          ctx.drawImage(photoCanvas, holeX, holeY, holeW, holeH);
-          ctx.restore();
-        } else {
-          // Draw photo inside hole coordinates
-          ctx.drawImage(photoCanvas, holeX, holeY, holeW, holeH);
-        }
-
-        // Clean up temporary canvas
-        photoCanvas.width = 1;
-        photoCanvas.height = 1;
-      }
-
-      // 2. Overlay Frame Template on top (Layer 2)
-      if (hasSolidCutout) {
-        // For frames with solid/opaque cutouts (e.g. JPG or non-transparent PNG), punch out hole on frame layer
-        const frameCanvas = document.createElement('canvas');
-        frameCanvas.width = canvasW;
-        frameCanvas.height = canvasH;
-        const fCtx = frameCanvas.getContext('2d');
-        if (fCtx) {
-          fCtx.drawImage(templateImg, 0, 0, canvasW, canvasH);
-          fCtx.clearRect(holeX, holeY, holeW, holeH);
-          ctx.drawImage(frameCanvas, 0, 0);
-          frameCanvas.width = 1;
-          frameCanvas.height = 1;
-        } else {
-          ctx.drawImage(templateImg, 0, 0, canvasW, canvasH);
-        }
+    if (settings.fitMode === 'cover') {
+      if (photoAspect > holeAspect) {
+        renderH = holeH;
+        renderW = holeH * photoAspect;
       } else {
-        ctx.drawImage(templateImg, 0, 0, canvasW, canvasH);
+        renderW = holeW;
+        renderH = holeW / photoAspect;
       }
+    } else if (settings.fitMode === 'contain') {
+      if (photoAspect > holeAspect) {
+        renderW = holeW;
+        renderH = holeW / photoAspect;
+      } else {
+        renderH = holeH;
+        renderW = holeH * photoAspect;
+      }
+    } else {
+      renderW = holeW;
+      renderH = holeH;
+    }
 
-      resolve(canvas);
-    };
+    const scaleMultiplier =
+      typeof settings.scale === 'number' && !isNaN(settings.scale) ? settings.scale : 1.0;
+    renderW *= scaleMultiplier;
+    renderH *= scaleMultiplier;
 
-    photoImg.onerror = (err) => reject(err);
-    photoImg.src = photoDataUrl;
-  });
+    const userOffsetX =
+      typeof settings.offsetX === 'number' && !isNaN(settings.offsetX) ? settings.offsetX : 0;
+    const userOffsetY =
+      typeof settings.offsetY === 'number' && !isNaN(settings.offsetY) ? settings.offsetY : 0;
+
+    const renderX = (holeW - renderW) / 2 + userOffsetX;
+    const renderY = (holeH - renderH) / 2 + userOffsetY;
+
+    photoCtx.drawImage(photoImg, renderX, renderY, renderW, renderH);
+
+    // Apply Lightroom Adjustments
+    applyLightroomAdjustments(photoCtx, holeW, holeH, settings);
+
+    if (settings.cornerRadius > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(holeX, holeY, holeW, holeH, settings.cornerRadius);
+      ctx.clip();
+      ctx.drawImage(photoCanvas, holeX, holeY, holeW, holeH);
+      ctx.restore();
+    } else {
+      ctx.drawImage(photoCanvas, holeX, holeY, holeW, holeH);
+    }
+
+    photoCanvas.width = 1;
+    photoCanvas.height = 1;
+  }
+
+  // Overlay Frame Template on top (Layer 2)
+  if (hasSolidCutout) {
+    const frameCanvas = document.createElement('canvas');
+    frameCanvas.width = canvasW;
+    frameCanvas.height = canvasH;
+    const fCtx = frameCanvas.getContext('2d');
+    if (fCtx) {
+      fCtx.drawImage(templateImg, 0, 0, canvasW, canvasH);
+      fCtx.clearRect(holeX, holeY, holeW, holeH);
+      ctx.drawImage(frameCanvas, 0, 0);
+      frameCanvas.width = 1;
+      frameCanvas.height = 1;
+    } else {
+      ctx.drawImage(templateImg, 0, 0, canvasW, canvasH);
+    }
+  } else {
+    ctx.drawImage(templateImg, 0, 0, canvasW, canvasH);
+  }
+
+  return canvas;
+}
+
+/**
+ * Generates a small lightweight JPEG thumbnail dataUrl from a full canvas
+ * to keep memory low during 150-photo batch runs.
+ */
+function createSmallThumbnailDataUrl(sourceCanvas: HTMLCanvasElement, maxSize: number = 120): string {
+  const w = sourceCanvas.width || 120;
+  const h = sourceCanvas.height || 90;
+  const ratio = Math.min(maxSize / w, maxSize / h, 1);
+  const tw = Math.max(1, Math.round(w * ratio));
+  const th = Math.max(1, Math.round(h * ratio));
+
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = tw;
+  thumbCanvas.height = th;
+  const tCtx = thumbCanvas.getContext('2d');
+  if (!tCtx) return '';
+  tCtx.drawImage(sourceCanvas, 0, 0, tw, th);
+  const url = thumbCanvas.toDataURL('image/jpeg', 0.8);
+  thumbCanvas.width = 1;
+  thumbCanvas.height = 1;
+  return url;
 }
 
 /**
@@ -573,7 +652,6 @@ export function generatePhotoExportFileName(
   index: number = 0,
   settings?: Partial<ExportNamingSettings>
 ): string {
-  // If user explicitly set a custom filename for this specific photo, prioritize it
   if (photo.customExportName && photo.customExportName.trim()) {
     let custom = photo.customExportName.trim().replace(/[\\/:*?"<>|]/g, '_');
     if (!/\.(png|jpe?g|webp)$/i.test(custom)) {
@@ -610,6 +688,23 @@ export function generatePhotoExportFileName(
   return result.replace(/[\\/:*?"<>|]/g, '_');
 }
 
+function makeUniqueFileName(desired: string, usedNames: Set<string>): string {
+  if (!usedNames.has(desired.toLowerCase())) {
+    usedNames.add(desired.toLowerCase());
+    return desired;
+  }
+  const dotIdx = desired.lastIndexOf('.');
+  const base = dotIdx > 0 ? desired.slice(0, dotIdx) : desired;
+  const ext = dotIdx > 0 ? desired.slice(dotIdx) : '.png';
+  let counter = 2;
+  while (usedNames.has(`${base}_${counter}${ext}`.toLowerCase())) {
+    counter++;
+  }
+  const unique = `${base}_${counter}${ext}`;
+  usedNames.add(unique.toLowerCase());
+  return unique;
+}
+
 /**
  * Renders and triggers an instant browser download for a single framed photo
  * with a customizable filename.
@@ -623,15 +718,8 @@ export async function exportSingleFramedPhoto(
   canvasWidth?: number,
   canvasHeight?: number,
   hasSolidCutout?: boolean
-): Promise<{ blob: Blob; fileName: string; dataUrl: string }> {
-  const templateImg = new Image();
-  templateImg.crossOrigin = 'anonymous';
-
-  await new Promise<void>((resolve, reject) => {
-    templateImg.onload = () => resolve();
-    templateImg.onerror = (err) => reject(err);
-    templateImg.src = templateImgUrl;
-  });
+): Promise<{ fileName: string; thumbnailUrl: string }> {
+  const templateImg = await loadImageElement(templateImgUrl);
 
   const canvas = await renderFramedPhotoCanvas(
     photo.dataUrl,
@@ -647,7 +735,7 @@ export async function exportSingleFramedPhoto(
     canvas.toBlob((b) => res(b || new Blob()), 'image/png', 0.95);
   });
 
-  const dataUrl = canvas.toDataURL('image/png', 0.95);
+  const thumbnailUrl = createSmallThumbnailDataUrl(canvas, 120);
 
   let finalFileName = customFileName?.trim() || photo.customExportName?.trim();
   if (!finalFileName) {
@@ -660,7 +748,6 @@ export async function exportSingleFramedPhoto(
     }
   }
 
-  // Trigger download in browser
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -668,18 +755,17 @@ export async function exportSingleFramedPhoto(
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-  // Clean up canvas
   canvas.width = 1;
   canvas.height = 1;
 
-  return { blob, fileName: finalFileName, dataUrl };
+  return { fileName: finalFileName, thumbnailUrl };
 }
 
 /**
  * Batch Process Queue Runner: Processes up to 150 photos in chunks.
- * Dynamically updates progress, applies custom filenames, releases memory, and generates zip archive.
+ * Dynamically updates monotonic progress, avoids filename collisions, keeps memory lean, and generates ZIP archive.
  */
 export async function batchProcessPhotos(
   photos: UserPhoto[],
@@ -691,22 +777,18 @@ export async function batchProcessPhotos(
   canvasHeight?: number,
   hasSolidCutout?: boolean,
   namingSettings?: Partial<ExportNamingSettings>
-): Promise<{ zipBlob: Blob; processedPhotos: UserPhoto[] }> {
-  // Preload frame template image
-  const templateImg = new Image();
-  templateImg.crossOrigin = 'anonymous';
-
-  await new Promise<void>((resolve, reject) => {
-    templateImg.onload = () => resolve();
-    templateImg.onerror = (err) => reject(err);
-    templateImg.src = templateImgUrl;
-  });
+): Promise<{ zipBlob: Blob; processedPhotos: UserPhoto[]; successCount: number; errorCount: number }> {
+  const templateImg = await loadImageElement(templateImgUrl);
 
   const zip = new JSZip();
   const folder = zip.folder('framed_photos');
-  const updatedPhotos: UserPhoto[] = [];
+  const updatedPhotos: UserPhoto[] = new Array(photos.length);
+  const usedNames = new Set<string>();
 
-  const batchSize = 4; // Parallel chunk size to maintain smooth UI performance
+  const batchSize = 4;
+  let completedCounter = 0;
+  let successCount = 0;
+  let errorCount = 0;
 
   for (let i = 0; i < photos.length; i += batchSize) {
     const chunk = photos.slice(i, i + batchSize);
@@ -714,7 +796,6 @@ export async function batchProcessPhotos(
     await Promise.all(
       chunk.map(async (photo, chunkIdx) => {
         const globalIdx = i + chunkIdx;
-        onProgress(globalIdx, photo.name, 50);
 
         try {
           const canvas = await renderFramedPhotoCanvas(
@@ -727,54 +808,49 @@ export async function batchProcessPhotos(
             hasSolidCutout
           );
 
-          // Convert canvas to PNG Blob
           const blob = await new Promise<Blob>((res) => {
             canvas.toBlob((b) => res(b || new Blob()), 'image/png', 0.95);
           });
 
-          const dataUrl = canvas.toDataURL('image/png', 0.9);
+          const thumbnailUrl = createSmallThumbnailDataUrl(canvas, 120);
 
-          // Add to zip folder with custom or template generated filename
-          const fileName = generatePhotoExportFileName(photo, globalIdx, namingSettings);
-          folder?.file(fileName, blob);
+          const desiredName = generatePhotoExportFileName(photo, globalIdx, namingSettings);
+          const uniqueName = makeUniqueFileName(desiredName, usedNames);
+          folder?.file(uniqueName, blob);
 
-          const updated: UserPhoto = {
+          updatedPhotos[globalIdx] = {
             ...photo,
             status: 'completed',
-            processedBlob: blob,
-            processedDataUrl: dataUrl,
+            processedDataUrl: thumbnailUrl || photo.dataUrl,
             progressPercent: 100,
           };
 
-          updatedPhotos[globalIdx] = updated;
-
-          // Clear temporary canvas reference to trigger GC
+          successCount++;
           canvas.width = 1;
           canvas.height = 1;
-
-          onProgress(globalIdx + 1, photo.name, 100);
         } catch (err: any) {
           console.error(`Error processing photo ${photo.name}:`, err);
+          errorCount++;
           updatedPhotos[globalIdx] = {
             ...photo,
             status: 'error',
             errorMessage: err.message || 'Processing failed',
           };
+        } finally {
+          completedCounter++;
+          onProgress(completedCounter, photo.name, 100);
         }
       })
     );
 
-    // Yield control to UI thread briefly
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 15));
   }
 
-  // Generate ZIP file
   const zipBlob = await zip.generateAsync({
     type: 'blob',
     compression: 'DEFLATE',
     compressionOptions: { level: 6 },
   });
 
-  return { zipBlob, processedPhotos: updatedPhotos };
+  return { zipBlob, processedPhotos: updatedPhotos, successCount, errorCount };
 }
-

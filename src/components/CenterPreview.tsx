@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -29,7 +29,7 @@ import {
   Camera,
 } from 'lucide-react';
 import { BatchProgress, EditSettings, FrameTemplate, HoleBoundingBox, UserPhoto } from '../types';
-import { renderFramedPhotoCanvas } from '../utils/imageProcessing';
+import { renderFramedPhotoCanvas, loadImageElement } from '../utils/imageProcessing';
 import { formatDurationSeconds, formatStopwatch, formatSpeed } from '../utils/format';
 
 interface CenterPreviewProps {
@@ -49,6 +49,9 @@ interface CenterPreviewProps {
   onRenamePhoto?: (photoId: string, newName: string) => void;
   onExportSinglePhoto?: (photoIndex: number, customName?: string) => Promise<void>;
   isExportingSingle?: boolean;
+  onPopulateSamplePhotos?: (targetCount: number) => void;
+  onUploadPhotos?: (files: FileList | File[]) => void;
+  isUploadingPhotos?: boolean;
 }
 
 export const CenterPreview: React.FC<CenterPreviewProps> = ({
@@ -68,15 +71,29 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
   onRenamePhoto,
   onExportSinglePhoto,
   isExportingSingle = false,
+  onPopulateSamplePhotos,
+  onUploadPhotos,
+  isUploadingPhotos = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const emptyUploadInputRef = useRef<HTMLInputElement>(null);
+
+  // Cached decoded HTMLImageElements to avoid re-decoding Data URLs on every slider/drag frame
+  const cachedTemplateRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
+  const cachedPhotoRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
+
+  // Latest state refs for native passive:false wheel zoom listener
+  const wheelStateRef = useRef({ settings, onChangeSettings, isProcessing });
+  wheelStateRef.current = { settings, onChangeSettings, isProcessing };
 
   const [previewMode, setPreviewMode] = useState<'composite' | 'debug_hole' | 'raw_photo'>('composite');
   const [showOriginal, setShowOriginal] = useState(false);
   const [zoomLevel, setZoomLevel] = useState(1.0);
   const [isRendering, setIsRendering] = useState(false);
+  const [renderError, setRenderError] = useState<string | null>(null);
   const [showFloatingHud, setShowFloatingHud] = useState(true);
+  const [canvasAspect, setCanvasAspect] = useState<{ w: number; h: number }>({ w: 1200, h: 900 });
 
   // Drag-to-pan state
   const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
@@ -176,20 +193,29 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
     }
   };
 
-  // Handle Scroll-Wheel Zoom
-  const handleWheel = useCallback(
-    (e: React.WheelEvent) => {
-      if (!onChangeSettings || isProcessing) return;
+  // Attach native non-passive wheel listener to allow preventDefault without browser console warnings
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const onNativeWheel = (e: WheelEvent) => {
+      const { settings: currSettings, onChangeSettings: changeFn, isProcessing: busy } =
+        wheelStateRef.current;
+      if (!changeFn || busy) return;
       e.preventDefault();
       const zoomDelta = e.deltaY < 0 ? 0.05 : -0.05;
-      const newScale = Math.min(3.5, Math.max(0.2, Number((settings.scale + zoomDelta).toFixed(2))));
-      onChangeSettings({
-        ...settings,
+      const newScale = Math.min(3.5, Math.max(0.2, Number((currSettings.scale + zoomDelta).toFixed(2))));
+      changeFn({
+        ...currSettings,
         scale: newScale,
       });
-    },
-    [onChangeSettings, settings, isProcessing]
-  );
+    };
+
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [currentPhoto, frameTemplate]);
 
   // Quick Nudge Helpers
   const nudge = (dx: number, dy: number) => {
@@ -207,24 +233,37 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
     onChangeSettings({ ...settings, scale: newScale });
   };
 
-  // Render composite canvas whenever photo, frame, settings, or hole change
+  // Render composite canvas whenever photo, frame, settings, or hole change (throttled via rAF)
   useEffect(() => {
     let isCancelled = false;
+    let rafId: number | null = null;
 
     async function updatePreview() {
       if (!currentPhoto || !frameTemplate || !canvasRef.current) return;
 
       setIsRendering(true);
+      setRenderError(null);
 
       try {
-        const templateImg = new Image();
-        templateImg.crossOrigin = 'anonymous';
+        // Reuse cached decoded template image if unchanged
+        let templateImg: HTMLImageElement;
+        if (cachedTemplateRef.current && cachedTemplateRef.current.url === frameTemplate.imageUrl) {
+          templateImg = cachedTemplateRef.current.img;
+        } else {
+          templateImg = await loadImageElement(frameTemplate.imageUrl);
+          cachedTemplateRef.current = { url: frameTemplate.imageUrl, img: templateImg };
+        }
 
-        await new Promise<void>((resolve, reject) => {
-          templateImg.onload = () => resolve();
-          templateImg.onerror = (err) => reject(err);
-          templateImg.src = frameTemplate.imageUrl;
-        });
+        if (isCancelled) return;
+
+        // Reuse cached decoded user photo if unchanged
+        let photoImg: HTMLImageElement;
+        if (cachedPhotoRef.current && cachedPhotoRef.current.url === currentPhoto.dataUrl) {
+          photoImg = cachedPhotoRef.current.img;
+        } else {
+          photoImg = await loadImageElement(currentPhoto.dataUrl);
+          cachedPhotoRef.current = { url: currentPhoto.dataUrl, img: photoImg };
+        }
 
         if (isCancelled) return;
 
@@ -232,90 +271,180 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
           ? { ...settings, exposure: 0, contrast: 0, saturation: 0, sharpness: 0, temperature: 0 }
           : settings;
 
+        const naturalW = frameTemplate.canvasWidth || templateImg.naturalWidth || 1200;
+        const naturalH = frameTemplate.canvasHeight || templateImg.naturalHeight || 900;
+
         const renderedCanvas = await renderFramedPhotoCanvas(
-          currentPhoto.dataUrl,
+          photoImg,
           templateImg,
           hole,
           effectiveSettings,
-          frameTemplate.canvasWidth || 1200,
-          frameTemplate.canvasHeight || 900,
+          naturalW,
+          naturalH,
           frameTemplate.hasSolidCutout
         );
 
-        if (isCancelled || !canvasRef.current) return;
+        if (isCancelled || !canvasRef.current) {
+          renderedCanvas.width = 1;
+          renderedCanvas.height = 1;
+          return;
+        }
 
         const targetCtx = canvasRef.current.getContext('2d');
         if (targetCtx) {
           canvasRef.current.width = renderedCanvas.width;
           canvasRef.current.height = renderedCanvas.height;
+          setCanvasAspect({ w: renderedCanvas.width, h: renderedCanvas.height });
           targetCtx.drawImage(renderedCanvas, 0, 0);
 
-          // Draw Debug Cutout Box Overlay if in debug mode
+          // Draw Debug Cutout Box Overlay if in debug mode (dim around hole, preserve photo inside!)
           if (previewMode === 'debug_hole') {
             targetCtx.save();
 
-            // Semi-transparent dim mask over template
-            targetCtx.fillStyle = 'rgba(0, 0, 0, 0.45)';
-            targetCtx.fillRect(0, 0, renderedCanvas.width, renderedCanvas.height);
+            const scaleX = renderedCanvas.width / naturalW;
+            const scaleY = renderedCanvas.height / naturalH;
+            const hx = hole.x * scaleX;
+            const hy = hole.y * scaleY;
+            const hw = hole.width * scaleX;
+            const hh = hole.height * scaleY;
 
-            // Clear hole area
-            targetCtx.clearRect(hole.x, hole.y, hole.width, hole.height);
+            // Dim ONLY the outer frame area (4 rectangles around the cutout hole so photo inside remains visible)
+            targetCtx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+            // Top bar
+            if (hy > 0) {
+              targetCtx.fillRect(0, 0, renderedCanvas.width, hy);
+            }
+            // Bottom bar
+            if (hy + hh < renderedCanvas.height) {
+              targetCtx.fillRect(0, hy + hh, renderedCanvas.width, renderedCanvas.height - (hy + hh));
+            }
+            // Left bar
+            if (hx > 0) {
+              targetCtx.fillRect(0, hy, hx, hh);
+            }
+            // Right bar
+            if (hx + hw < renderedCanvas.width) {
+              targetCtx.fillRect(hx + hw, hy, renderedCanvas.width - (hx + hw), hh);
+            }
 
-            // Glowing Animated Accent Border around hole
+            // Glowing Accent Border around hole
             targetCtx.strokeStyle = '#6366F1';
-            targetCtx.lineWidth = 6;
+            targetCtx.lineWidth = Math.max(3, Math.round(6 * scaleX));
             targetCtx.setLineDash([12, 8]);
-            targetCtx.strokeRect(hole.x, hole.y, hole.width, hole.height);
+            targetCtx.strokeRect(hx, hy, hw, hh);
 
             // Corner Handles
             targetCtx.fillStyle = '#EC4899';
-            const s = 12;
-            targetCtx.fillRect(hole.x - s / 2, hole.y - s / 2, s, s);
-            targetCtx.fillRect(hole.x + hole.width - s / 2, hole.y - s / 2, s, s);
-            targetCtx.fillRect(hole.x - s / 2, hole.y + hole.height - s / 2, s, s);
-            targetCtx.fillRect(hole.x + hole.width - s / 2, hole.y + hole.height - s / 2, s, s);
+            const s = Math.max(8, Math.round(12 * scaleX));
+            targetCtx.fillRect(hx - s / 2, hy - s / 2, s, s);
+            targetCtx.fillRect(hx + hw - s / 2, hy - s / 2, s, s);
+            targetCtx.fillRect(hx - s / 2, hy + hh - s / 2, s, s);
+            targetCtx.fillRect(hx + hw - s / 2, hy + hh - s / 2, s, s);
 
             // Label Tag
+            const tagY = Math.max(4, hy - 32);
             targetCtx.fillStyle = '#1E1B4B';
-            targetCtx.fillRect(hole.x, Math.max(0, hole.y - 32), 220, 28);
+            targetCtx.fillRect(hx, tagY, Math.min(280, renderedCanvas.width - hx), 26);
             targetCtx.fillStyle = '#A5B4FC';
             targetCtx.font = 'bold 13px monospace';
-            targetCtx.fillText(`Cutout: ${Math.round(hole.width)}x${Math.round(hole.height)} at (${Math.round(hole.x)},${Math.round(hole.y)})`, hole.x + 8, Math.max(18, hole.y - 12));
+            targetCtx.fillText(
+              `Cutout: ${Math.round(hole.width)}x${Math.round(hole.height)} at (${Math.round(hole.x)},${Math.round(hole.y)})`,
+              hx + 8,
+              tagY + 17
+            );
 
             targetCtx.restore();
           }
         }
-      } catch (err) {
+
+        // Release temporary canvas GPU/RAM backing store immediately
+        renderedCanvas.width = 1;
+        renderedCanvas.height = 1;
+      } catch (err: any) {
         console.error('Preview render error:', err);
+        if (!isCancelled) {
+          setRenderError(err?.message || 'Unable to render photo inside frame.');
+        }
       } finally {
         if (!isCancelled) setIsRendering(false);
       }
     }
 
-    updatePreview();
+    rafId = requestAnimationFrame(() => {
+      updatePreview();
+    });
 
     return () => {
       isCancelled = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [currentPhoto, frameTemplate, hole, settings, previewMode, showOriginal]);
 
   if (!currentPhoto) {
     return (
-      <div className="flex-1 bg-[#09090C] flex flex-col items-center justify-center p-8 text-center border-r border-[#22222a]">
+      <div className="order-first lg:order-none flex-1 min-w-0 min-h-[380px] sm:min-h-[440px] bg-[#09090C] flex flex-col items-center justify-center p-8 text-center border-b lg:border-b-0 lg:border-r border-[#22222a]">
+        {onUploadPhotos && (
+          <input
+            ref={emptyUploadInputRef}
+            type="file"
+            multiple
+            accept="image/*, .heic, .heif, image/heic, image/heif, .cr2, .cr3, .crw, .nef, .nrw, .arw, .srf, .sr2, .raf, .rw2, .orf, .pef, .ptx, .dng, .rwl, .raw, .srw"
+            className="hidden"
+            onChange={(e) => {
+              const selected = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = '';
+              if (selected.length > 0) {
+                onUploadPhotos(selected);
+              }
+            }}
+          />
+        )}
         <div className="w-20 h-20 rounded-2xl bg-[#14141A] border border-[#282832] flex items-center justify-center mb-4 shadow-xl">
-          <ImageIcon className="w-10 h-10 text-zinc-600 animate-pulse" />
+          {isUploadingPhotos ? (
+            <Sparkles className="w-10 h-10 text-indigo-400 animate-spin" />
+          ) : (
+            <ImageIcon className="w-10 h-10 text-zinc-600 animate-pulse" />
+          )}
         </div>
-        <h3 className="text-base font-bold text-zinc-200 mb-1">No Photo Selected</h3>
+        <h3 className="text-base font-bold text-zinc-200 mb-1">
+          {isUploadingPhotos ? 'Loading & Preparing Photos...' : 'No Photo Selected'}
+        </h3>
         <p className="text-xs text-zinc-400 max-w-sm mb-6">
-          Upload user photos or click &quot;Fill Sample Set&quot; in the header to preview Lightroom adjustments and transparent frame window overlays.
+          {isUploadingPhotos
+            ? 'Decoding uploaded photos and fitting them into your frame window...'
+            : 'Upload photos in Zone B (or click below) or fill with sample photos to preview Lightroom adjustments and frame overlays.'}
         </p>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          {onUploadPhotos && (
+            <button
+              type="button"
+              disabled={isUploadingPhotos}
+              onClick={() => emptyUploadInputRef.current?.click()}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-950/50 transition disabled:opacity-50"
+            >
+              <ImageIcon className="w-4 h-4" />
+              <span>Upload Photos</span>
+            </button>
+          )}
+          {onPopulateSamplePhotos && (
+            <button
+              type="button"
+              disabled={isUploadingPhotos}
+              onClick={() => onPopulateSamplePhotos(5)}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-indigo-950/50 transition disabled:opacity-50"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Fill Sample Set (5 Photos)</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
 
   if (!frameTemplate) {
     return (
-      <div className="flex-1 bg-[#09090C] flex flex-col items-center justify-center p-8 text-center border-r border-[#22222a]">
+      <div className="order-first lg:order-none flex-1 min-w-0 min-h-[380px] sm:min-h-[440px] bg-[#09090C] flex flex-col items-center justify-center p-8 text-center border-b lg:border-b-0 lg:border-r border-[#22222a]">
         <div className="w-20 h-20 rounded-2xl bg-[#14141A] border border-[#282832] flex items-center justify-center mb-4 shadow-xl">
           <Layers className="w-10 h-10 text-indigo-400 animate-pulse" />
         </div>
@@ -328,7 +457,7 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
   }
 
   return (
-    <div className="flex-1 bg-[#0A0A0D] flex flex-col h-full overflow-hidden relative select-none border-r border-[#22222a]">
+    <div className="order-first lg:order-none flex-1 min-w-0 min-h-[460px] bg-[#0A0A0D] flex flex-col lg:h-full lg:overflow-hidden relative select-none border-b lg:border-b-0 lg:border-r border-[#22222a]">
       {/* Viewport Toolbar */}
       <div className="bg-[#101014] border-b border-[#22222a] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 z-10">
         {/* Mode Switcher */}
@@ -495,8 +624,7 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
       {/* Main Canvas Viewport Area */}
       <div
         ref={containerRef}
-        onWheel={handleWheel}
-        className="flex-1 overflow-auto flex items-center justify-center p-6 relative bg-[radial-gradient(#1E1E28_1px,transparent_1px)] [background-size:16px_16px] touch-none"
+        className="flex-1 overflow-auto flex p-6 relative bg-[radial-gradient(#1E1E28_1px,transparent_1px)] [background-size:16px_16px] touch-none"
       >
         {/* Floating Quick On-Canvas Direction & Zoom Controls HUD */}
         {onChangeSettings && !isProcessing && (
@@ -688,15 +816,33 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
           </div>
         )}
 
+        {isUploadingPhotos && !isProcessing && (
+          <div className="absolute top-4 left-4 bg-emerald-950/90 border border-emerald-500/40 text-emerald-200 text-xs px-3 py-1.5 rounded-full flex items-center gap-2 shadow-lg backdrop-blur z-20">
+            <Sparkles className="w-3.5 h-3.5 animate-spin" />
+            <span>Decoding uploaded photos...</span>
+          </div>
+        )}
+
+        {renderError && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 bg-rose-950/95 border border-rose-500/60 text-rose-200 text-xs px-4 py-2 rounded-xl shadow-xl z-30 max-w-md text-center">
+            Preview error: {renderError}
+          </div>
+        )}
+
         {previewMode === 'raw_photo' ? (
           <div
-            className="transition-transform duration-150 shadow-2xl rounded-lg overflow-hidden border border-[#282832]"
-            style={{ transform: `scale(${zoomLevel})` }}
+            className={`m-auto shadow-2xl rounded-lg overflow-hidden border border-[#282832] ${
+              zoomLevel > 1 ? 'shrink-0' : 'max-w-full'
+            }`}
           >
             <img
               src={currentPhoto.dataUrl}
               alt={currentPhoto.name}
-              className="max-h-[600px] object-contain rounded"
+              style={{
+                maxHeight: `${Math.round(600 * zoomLevel)}px`,
+                maxWidth: zoomLevel > 1 ? 'none' : '100%',
+              }}
+              className="object-contain rounded block"
             />
           </div>
         ) : (
@@ -705,13 +851,26 @@ export const CenterPreview: React.FC<CenterPreviewProps> = ({
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
-            className={`transition-transform duration-150 shadow-2xl rounded-lg overflow-hidden border border-[#282832]/80 bg-black/40 relative ${
-              isDraggingPhoto ? 'cursor-grabbing scale-[1.002]' : 'cursor-grab hover:border-indigo-500/50'
+            className={`m-auto shadow-2xl rounded-lg overflow-hidden border border-[#282832]/80 bg-black/40 relative ${
+              zoomLevel > 1 ? 'shrink-0' : 'max-w-full'
+            } ${
+              isDraggingPhoto ? 'cursor-grabbing' : 'cursor-grab hover:border-indigo-500/50'
             }`}
-            style={{ transform: `scale(${zoomLevel})` }}
             title="Click and drag to adjust Top / Bottom / Left / Right photo positioning inside frame • Scroll wheel to zoom"
           >
-            <canvas ref={canvasRef} className="max-h-[620px] max-w-full object-contain block pointer-events-none" />
+            <canvas
+              ref={canvasRef}
+              style={{
+                width:
+                  zoomLevel === 1
+                    ? 'auto'
+                    : `${Math.round((Math.min(760, 560 * (canvasAspect.w / Math.max(1, canvasAspect.h)))) * zoomLevel)}px`,
+                height: 'auto',
+                maxHeight: zoomLevel === 1 ? '620px' : 'none',
+                maxWidth: zoomLevel === 1 ? '100%' : 'none',
+              }}
+              className="block pointer-events-none"
+            />
             <div className="absolute top-2 left-2 bg-black/60 text-zinc-400 hover:text-white px-2 py-0.5 rounded text-[10px] font-mono pointer-events-none opacity-80 backdrop-blur flex items-center gap-1">
               <Move className="w-3 h-3 text-indigo-400" />
               <span>Drag canvas to position • Wheel to zoom</span>

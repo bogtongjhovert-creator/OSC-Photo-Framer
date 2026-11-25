@@ -41,7 +41,6 @@ export interface UserPhoto {
   file?: File;
   status: 'queued' | 'processing' | 'completed' | 'error';
   processedDataUrl?: string;
-  processedBlob?: Blob;
   errorMessage?: string;
   progressPercent?: number;
   customExportName?: string;

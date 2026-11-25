@@ -1,16 +1,157 @@
 import express from "express";
 import path from "path";
+import os from "os";
+import fs from "fs/promises";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import { createServer as createViteServer } from "vite";
 import multer from "multer";
 import sharp from "sharp";
 import JSZip from "jszip";
+import heicConvert from "heic-convert";
+
+const execFileAsync = promisify(execFile);
 
 const upload = multer({
   limits: { fileSize: 100 * 1024 * 1024 }, // 100MB per photo for DSLR RAW files
 });
 
-function extractEmbeddedJpegFromBuffer(buffer: Buffer): Buffer | null {
-  if (!buffer || buffer.length < 100) return null;
+async function validateJpegBuffer(buf: Buffer): Promise<Buffer> {
+  if (!Buffer.isBuffer(buf) || buf.length < 100) {
+    throw new Error("Converted buffer is empty or truncated");
+  }
+  const meta = await sharp(buf).metadata();
+  if (!meta.width || !meta.height || meta.width <= 0 || meta.height <= 0) {
+    throw new Error("Converted image has invalid dimensions");
+  }
+  if (meta.format !== "jpeg") {
+    return await sharp(buf).jpeg({ quality: 94 }).toBuffer();
+  }
+  return buf;
+}
+
+async function convertHeicWithImageMagick(buffer: Buffer): Promise<Buffer> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "heic-im-"));
+  const inputPath = path.join(tmpDir, "input.heic");
+  const outputPath = path.join(tmpDir, "output.jpg");
+
+  try {
+    await fs.writeFile(inputPath, buffer);
+
+    // Primary attempt: extract frame [0] (the full-resolution primary image, ignoring depth/gainmap/thumb layers)
+    try {
+      await execFileAsync(
+        "convert",
+        [`${inputPath}[0]`, "-auto-orient", "-quality", "94", outputPath],
+        { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }
+      );
+      const outBuf = await fs.readFile(outputPath);
+      return await validateJpegBuffer(outBuf);
+    } catch {
+      // Fallback: decode all frames and pick the largest JPEG generated
+      const multiPattern = path.join(tmpDir, "frame.jpg");
+      await execFileAsync(
+        "convert",
+        [inputPath, "-auto-orient", "-quality", "94", multiPattern],
+        { timeout: 30000, maxBuffer: 10 * 1024 * 1024 }
+      );
+      const files = (await fs.readdir(tmpDir)).filter(
+        (f) => f.startsWith("frame") && f.endsWith(".jpg")
+      );
+      if (files.length === 0) {
+        throw new Error("ImageMagick produced no output JPEG files");
+      }
+      let bestBuf: Buffer | null = null;
+      let bestArea = 0;
+      for (const f of files) {
+        try {
+          const candidate = await fs.readFile(path.join(tmpDir, f));
+          const meta = await sharp(candidate).metadata();
+          const area = (meta.width || 0) * (meta.height || 0);
+          if (area > bestArea) {
+            bestArea = area;
+            bestBuf = candidate;
+          }
+        } catch {
+          // Ignore unreadable auxiliary layer
+        }
+      }
+      if (!bestBuf) {
+        throw new Error("No valid JPEG frame extracted by ImageMagick");
+      }
+      return await validateJpegBuffer(bestBuf);
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function inspectJpegSliceServer(
+  buffer: Buffer,
+  start: number,
+  maxEnd: number
+): { valid: boolean; width: number; height: number } {
+  let pos = start + 2;
+  let width = 0;
+  let height = 0;
+  let hasDecodableSof = false;
+  let hasSos = false;
+
+  while (pos < maxEnd - 1) {
+    if (buffer[pos] !== 0xff) {
+      return { valid: false, width: 0, height: 0 };
+    }
+    while (pos < maxEnd - 1 && buffer[pos + 1] === 0xff) {
+      pos++;
+    }
+    if (pos >= maxEnd - 1) break;
+
+    const marker = buffer[pos + 1];
+    if (marker === 0x00) return { valid: false, width: 0, height: 0 };
+    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+      pos += 2;
+      continue;
+    }
+    if (marker === 0xd9) break;
+
+    // Reject Lossless / Arithmetic / Differential JPEGs (SOF3 0xC3, etc.)
+    if (
+      marker === 0xc3 ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      return { valid: false, width: 0, height: 0 };
+    }
+
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (pos + 9 <= maxEnd) {
+        height = (buffer[pos + 5] << 8) | buffer[pos + 6];
+        width = (buffer[pos + 7] << 8) | buffer[pos + 8];
+        if (width > 0 && height > 0) hasDecodableSof = true;
+      }
+    }
+
+    if (marker === 0xda) {
+      hasSos = true;
+      break;
+    }
+
+    if (pos + 3 >= maxEnd) break;
+    const segLen = (buffer[pos + 2] << 8) | buffer[pos + 3];
+    if (segLen < 2 || pos + 2 + segLen > maxEnd) {
+      return { valid: false, width: 0, height: 0 };
+    }
+    pos += 2 + segLen;
+  }
+
+  return { valid: hasDecodableSof && hasSos, width, height };
+}
+
+function extractAllEmbeddedJpegsFromBuffer(buffer: Buffer): Buffer[] {
+  if (!buffer || buffer.length < 100) return [];
+
+  const allCandidates: { offset: number; length: number; area: number }[] = [];
 
   // 1. Check TIFF IFD structure (Canon CR2, Nikon NEF, Sony ARW, DNG, Pentax PEF, Olympus ORF, Panasonic RW2)
   const isLE = buffer[0] === 0x49 && buffer[1] === 0x49; // 'II'
@@ -24,14 +165,14 @@ function extractEmbeddedJpegFromBuffer(buffer: Buffer): Buffer | null {
       if (ifd0Offset > 0 && ifd0Offset < buffer.length - 2) {
         const visited = new Set<number>();
         const ifdQueue: number[] = [ifd0Offset];
-        const candidates: { offset: number; length: number; area: number }[] = [];
 
-        while (ifdQueue.length > 0) {
+        while (ifdQueue.length > 0 && visited.size < 64) {
           const curOffset = ifdQueue.shift()!;
           if (!curOffset || curOffset >= buffer.length - 2 || visited.has(curOffset)) continue;
           visited.add(curOffset);
 
           const numEntries = readU16(curOffset);
+          if (numEntries > 512) continue;
           let entryOffset = curOffset + 2;
 
           let jpegOffset = 0;
@@ -40,6 +181,7 @@ function extractEmbeddedJpegFromBuffer(buffer: Buffer): Buffer | null {
           let stripByteCount = 0;
           let width = 0;
           let height = 0;
+          let photometric = 0;
 
           for (let i = 0; i < numEntries; i++) {
             if (entryOffset + 12 > buffer.length) break;
@@ -51,14 +193,15 @@ function extractEmbeddedJpegFromBuffer(buffer: Buffer): Buffer | null {
 
             if (tag === 0x0100) width = value;
             else if (tag === 0x0101) height = value;
+            else if (tag === 0x0106) photometric = value;
             else if (tag === 0x0201) jpegOffset = value;
             else if (tag === 0x0202) jpegLength = value;
-            else if (tag === 0x0111) stripOffset = value;
-            else if (tag === 0x0117) stripByteCount = value;
+            else if (tag === 0x0111 && count === 1) stripOffset = value;
+            else if (tag === 0x0117 && count === 1) stripByteCount = value;
             else if (tag === 0x014a) {
               if (count === 1) ifdQueue.push(value);
               else {
-                for (let s = 0; s < Math.min(count, 10); s++) {
+                for (let s = 0; s < Math.min(count, 16); s++) {
                   const subPtr = value + s * 4;
                   if (subPtr + 4 <= buffer.length) ifdQueue.push(readU32(subPtr));
                 }
@@ -70,14 +213,24 @@ function extractEmbeddedJpegFromBuffer(buffer: Buffer): Buffer | null {
             entryOffset += 12;
           }
 
-          if (jpegOffset > 0 && jpegLength > 500 && jpegOffset + jpegLength <= buffer.length) {
-            if (buffer[jpegOffset] === 0xff && buffer[jpegOffset + 1] === 0xd8) {
-              candidates.push({ offset: jpegOffset, length: jpegLength, area: width * height || jpegLength });
+          if (photometric !== 32803) {
+            if (jpegOffset > 0 && jpegLength > 500 && jpegOffset + jpegLength <= buffer.length) {
+              if (buffer[jpegOffset] === 0xff && buffer[jpegOffset + 1] === 0xd8) {
+                const info = inspectJpegSliceServer(buffer, jpegOffset, jpegOffset + jpegLength);
+                if (info.valid) {
+                  const area = (info.width || width) * (info.height || height) || jpegLength;
+                  allCandidates.push({ offset: jpegOffset, length: jpegLength, area });
+                }
+              }
             }
-          }
-          if (stripOffset > 0 && stripByteCount > 500 && stripOffset + stripByteCount <= buffer.length) {
-            if (buffer[stripOffset] === 0xff && buffer[stripOffset + 1] === 0xd8) {
-              candidates.push({ offset: stripOffset, length: stripByteCount, area: width * height || stripByteCount });
+            if (stripOffset > 0 && stripByteCount > 500 && stripOffset + stripByteCount <= buffer.length) {
+              if (buffer[stripOffset] === 0xff && buffer[stripOffset + 1] === 0xd8) {
+                const info = inspectJpegSliceServer(buffer, stripOffset, stripOffset + stripByteCount);
+                if (info.valid) {
+                  const area = (info.width || width) * (info.height || height) || stripByteCount;
+                  allCandidates.push({ offset: stripOffset, length: stripByteCount, area });
+                }
+              }
             }
           }
 
@@ -85,12 +238,6 @@ function extractEmbeddedJpegFromBuffer(buffer: Buffer): Buffer | null {
             const nextIfd = readU32(entryOffset);
             if (nextIfd > 0 && !visited.has(nextIfd)) ifdQueue.push(nextIfd);
           }
-        }
-
-        if (candidates.length > 0) {
-          candidates.sort((a, b) => b.area - a.area);
-          const best = candidates[0];
-          return buffer.subarray(best.offset, best.offset + best.length);
         }
       }
     } catch (e) {
@@ -109,107 +256,137 @@ function extractEmbeddedJpegFromBuffer(buffer: Buffer): Buffer | null {
       buffer[jpegOffset] === 0xff &&
       buffer[jpegOffset + 1] === 0xd8
     ) {
-      return buffer.subarray(jpegOffset, jpegOffset + jpegLength);
+      const info = inspectJpegSliceServer(buffer, jpegOffset, jpegOffset + jpegLength);
+      if (info.valid) {
+        allCandidates.push({
+          offset: jpegOffset,
+          length: jpegLength,
+          area: info.width * info.height || jpegLength,
+        });
+      }
     }
   }
 
-  // 3. Universal JPEG Stream Scanner
-  const len = buffer.length;
-  const candidates: { start: number; end: number; size: number; area: number }[] = [];
-  let i = 0;
+  // 3. Universal JPEG Stream Scanner (handles CR3 PRVW, MakerNote previews, etc.)
+  const hasLargeCandidate = allCandidates.some((c) => c.area >= 800 * 600 && c.length > 100000);
+  if (!hasLargeCandidate) {
+    const len = buffer.length;
+    let i = 0;
 
-  while (i < len - 3) {
-    if (buffer[i] === 0xff && buffer[i + 1] === 0xd8 && buffer[i + 2] === 0xff) {
-      const start = i;
-      let pos = i + 2;
-      let foundEoi = false;
-      let width = 0;
-      let height = 0;
+    while (i < len - 3) {
+      if (buffer[i] === 0xff && buffer[i + 1] === 0xd8 && buffer[i + 2] === 0xff) {
+        const start = i;
+        let pos = i + 2;
+        let foundValidSof = false;
+        let rejectedSof = false;
+        let foundSos = false;
+        let foundEoi = false;
+        let width = 0;
+        let height = 0;
 
-      while (pos < len - 1) {
-        if (buffer[pos] !== 0xff) {
-          pos++;
-          continue;
-        }
+        while (pos < len - 1) {
+          if (buffer[pos] !== 0xff) break;
+          while (pos < len - 1 && buffer[pos + 1] === 0xff) pos++;
+          if (pos >= len - 1) break;
 
-        const marker = buffer[pos + 1];
-        if (marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) {
-          pos += 2;
-          continue;
-        }
-
-        if (marker === 0xd9) {
-          foundEoi = true;
-          pos += 2;
-          break;
-        }
-
-        if (marker === 0xda) {
-          pos += 2;
-          if (pos + 2 <= len) {
-            const sosLen = (buffer[pos] << 8) | buffer[pos + 1];
-            pos += sosLen;
+          const marker = buffer[pos + 1];
+          if (marker === 0x00) break;
+          if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+            pos += 2;
+            continue;
           }
-          while (pos < len - 1) {
-            if (buffer[pos] === 0xff) {
-              const m2 = buffer[pos + 1];
-              if (m2 === 0xd9) {
-                foundEoi = true;
-                pos += 2;
-                break;
-              } else if (m2 === 0x00 || (m2 >= 0xd0 && m2 <= 0xd7)) {
-                pos += 2;
+
+          if (marker === 0xd9) {
+            foundEoi = true;
+            pos += 2;
+            break;
+          }
+
+          if (
+            marker === 0xc3 ||
+            (marker >= 0xc5 && marker <= 0xc7) ||
+            (marker >= 0xc9 && marker <= 0xcb) ||
+            (marker >= 0xcd && marker <= 0xcf)
+          ) {
+            rejectedSof = true;
+            break;
+          }
+
+          if (marker === 0xda) {
+            foundSos = true;
+            pos += 2;
+            if (pos + 2 <= len) {
+              const sosLen = (buffer[pos] << 8) | buffer[pos + 1];
+              if (sosLen < 2 || pos + sosLen > len) break;
+              pos += sosLen;
+            } else {
+              break;
+            }
+            while (pos < len - 1) {
+              if (buffer[pos] === 0xff) {
+                const m2 = buffer[pos + 1];
+                if (m2 === 0xd9) {
+                  foundEoi = true;
+                  pos += 2;
+                  break;
+                } else if (m2 === 0x00 || (m2 >= 0xd0 && m2 <= 0xd7) || m2 === 0xff) {
+                  pos += m2 === 0xff ? 1 : 2;
+                } else {
+                  pos++;
+                }
               } else {
                 pos++;
               }
-            } else {
-              pos++;
+            }
+            break;
+          }
+
+          if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+            if (pos + 9 <= len) {
+              height = (buffer[pos + 5] << 8) | buffer[pos + 6];
+              width = (buffer[pos + 7] << 8) | buffer[pos + 8];
+              if (width > 0 && height > 0) foundValidSof = true;
             }
           }
-          break;
-        }
 
-        if (
-          (marker >= 0xc0 && marker <= 0xc3) ||
-          (marker >= 0xc5 && marker <= 0xcb) ||
-          (marker >= 0xcd && marker <= 0xcf)
-        ) {
-          if (pos + 9 <= len) {
-            height = (buffer[pos + 5] << 8) | buffer[pos + 6];
-            width = (buffer[pos + 7] << 8) | buffer[pos + 8];
+          if (pos + 3 < len) {
+            const segLen = (buffer[pos + 2] << 8) | buffer[pos + 3];
+            if (segLen >= 2 && pos + 2 + segLen <= len) pos += 2 + segLen;
+            else break;
+          } else {
+            break;
           }
         }
 
-        if (pos + 3 <= len) {
-          const segLen = (buffer[pos + 2] << 8) | buffer[pos + 3];
-          if (segLen >= 2) pos += 2 + segLen;
-          else pos += 2;
-        } else {
-          pos += 2;
+        if (!rejectedSof && foundValidSof && foundSos && foundEoi && pos > start) {
+          const sliceLen = pos - start;
+          if (sliceLen > 500) {
+            allCandidates.push({
+              offset: start,
+              length: sliceLen,
+              area: width * height || sliceLen,
+            });
+          }
+          i = pos - 1;
         }
       }
-
-      if (foundEoi && pos > start) {
-        const sliceLen = pos - start;
-        candidates.push({
-          start,
-          end: pos,
-          size: sliceLen,
-          area: width * height || sliceLen,
-        });
-        i = pos - 1;
-      }
+      i++;
     }
-    i++;
   }
 
-  if (candidates.length > 0) {
-    candidates.sort((a, b) => b.area - a.area);
-    const best = candidates[0];
-    return buffer.subarray(best.start, best.end);
+  allCandidates.sort((a, b) => b.area - a.area);
+
+  const seen = new Set<string>();
+  const buffers: Buffer[] = [];
+  for (const c of allCandidates) {
+    const key = `${c.offset}:${c.length}`;
+    if (!seen.has(key) && c.length > 500 && c.offset + c.length <= buffer.length) {
+      seen.add(key);
+      buffers.push(buffer.subarray(c.offset, c.offset + c.length));
+    }
   }
 
-  return null;
+  return buffers;
 }
 
 async function startServer() {
@@ -224,24 +401,98 @@ async function startServer() {
     res.json({ status: "ok", app: "AutoFrame Studio Pro API" });
   });
 
-  // API: Convert HEIC / HEIF image to JPEG using Sharp (Native libheif)
+  // API: Convert HEIC / HEIF / non-native image to JPEG
+  // Chain: 1) Sharp (standard/AVIF), 2) Native ImageMagick libheif+libde265 (isolated child process), 3) heic-convert WASM
   app.post("/api/convert-heic", upload.single("file"), async (req: any, res: any) => {
     try {
       const file = req.file;
-      if (!file) {
-        res.status(400).json({ error: "No HEIC file provided" });
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        res.status(400).json({ error: "No image file provided or file is empty (0 bytes)" });
         return;
       }
-      const jpegBuffer = await sharp(file.buffer)
-        .rotate() // Auto-orient via EXIF tags from iPhone
-        .jpeg({ quality: 94 })
-        .toBuffer();
 
-      res.setHeader("Content-Type", "image/jpeg");
-      res.send(jpegBuffer);
+      const errors: string[] = [];
+
+      // Strategy 1: Sharp (handles AVIF, JPEG/PNG/TIFF misnamed .heic, etc.)
+      try {
+        const jpegBuffer = await sharp(file.buffer)
+          .rotate()
+          .jpeg({ quality: 94 })
+          .toBuffer();
+        const verified = await validateJpegBuffer(jpegBuffer);
+        res.setHeader("Content-Type", "image/jpeg");
+        res.send(verified);
+        return;
+      } catch (sharpErr: any) {
+        errors.push(`sharp: ${sharpErr?.message || "unsupported"}`);
+      }
+
+      // Strategy 2: Native C++ ImageMagick (libheif + libde265) in isolated child process
+      try {
+        const imJpeg = await convertHeicWithImageMagick(file.buffer);
+        res.setHeader("Content-Type", "image/jpeg");
+        res.send(imJpeg);
+        return;
+      } catch (imErr: any) {
+        errors.push(`imagemagick: ${imErr?.message || "decode failed"}`);
+      }
+
+      // Strategy 3: heic-convert WASM fallback (try single primary image, then all frames)
+      try {
+        let convertedBuf: Buffer | null = null;
+        try {
+          const outputBuffer = await heicConvert({
+            buffer: file.buffer,
+            format: "JPEG",
+            quality: 0.94,
+          });
+          convertedBuf = Buffer.isBuffer(outputBuffer)
+            ? outputBuffer
+            : Buffer.from(outputBuffer);
+        } catch {
+          const frames = await heicConvert.all({
+            buffer: file.buffer,
+            format: "JPEG",
+            quality: 0.94,
+          });
+          for (const frame of frames) {
+            try {
+              const out = await frame.convert();
+              const buf = Buffer.isBuffer(out) ? out : Buffer.from(out);
+              if (!convertedBuf || buf.length > convertedBuf.length) {
+                convertedBuf = buf;
+              }
+            } catch {
+              // Skip auxiliary/depth frame
+            }
+          }
+        }
+
+        if (!convertedBuf) {
+          throw new Error("heic-convert returned no frames");
+        }
+
+        const orientedJpeg = await sharp(convertedBuf)
+          .rotate()
+          .jpeg({ quality: 94 })
+          .toBuffer()
+          .catch(() => convertedBuf!);
+
+        const verified = await validateJpegBuffer(orientedJpeg);
+        res.setHeader("Content-Type", "image/jpeg");
+        res.send(verified);
+        return;
+      } catch (hcErr: any) {
+        errors.push(`heic-convert: ${hcErr?.message || "decode failed"}`);
+      }
+
+      console.error("All HEIC conversion strategies failed:", errors.join(" | "));
+      res.status(422).json({
+        error: `Unable to decode HEIC/HEIF file (${errors.join("; ")})`,
+      });
     } catch (err: any) {
       console.error("HEIC conversion error:", err);
-      res.status(500).json({ error: err.message || "Failed to convert HEIC" });
+      res.status(500).json({ error: err?.message || "Failed to convert image" });
     }
   });
 
@@ -254,19 +505,22 @@ async function startServer() {
         return;
       }
 
-      // Try extracting embedded high-res JPEG first
-      const previewBuffer = extractEmbeddedJpegFromBuffer(file.buffer);
+      // Try extracting embedded high-res JPEG candidates in resolution order
+      const previewCandidates = extractAllEmbeddedJpegsFromBuffer(file.buffer);
 
-      if (previewBuffer && previewBuffer.length > 500) {
-        // Auto-orient via EXIF orientation if available and optimize
-        const processedJpeg = await sharp(previewBuffer)
-          .rotate()
-          .jpeg({ quality: 94 })
-          .toBuffer();
+      for (const previewBuffer of previewCandidates) {
+        try {
+          const processedJpeg = await sharp(previewBuffer)
+            .rotate()
+            .jpeg({ quality: 94 })
+            .toBuffer();
 
-        res.setHeader("Content-Type", "image/jpeg");
-        res.send(processedJpeg);
-        return;
+          res.setHeader("Content-Type", "image/jpeg");
+          res.send(processedJpeg);
+          return;
+        } catch {
+          // Try next candidate
+        }
       }
 
       // Direct Sharp decoding attempt (e.g. for DNG/TIFF-based RAW)

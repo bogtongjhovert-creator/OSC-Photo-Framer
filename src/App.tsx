@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Header } from './components/Header';
 import { LeftPanel } from './components/LeftPanel';
 import { CenterPreview } from './components/CenterPreview';
@@ -29,23 +29,26 @@ import {
   batchProcessPhotos,
   exportSingleFramedPhoto,
 } from './utils/imageProcessing';
-import { isHeicFile, readFileToDataUrl } from './utils/heicHelper';
+import { isHeicFile, isSupportedImageFile, readFileToDataUrl } from './utils/heicHelper';
 import { isRawFile, getRawFormatLabel } from './utils/rawHelper';
 
 export default function App() {
   const MAX_PHOTOS = 150;
 
-  // Initial Sample Frames (Default Panpacific University in Color & B&W)
-  const [frames, setFrames] = useState<FrameTemplate[]>(() => generateSampleFrames());
+  // Initial Sample Frames (generated once on mount)
+  const initialFramesRef = useRef<FrameTemplate[] | null>(null);
+  if (!initialFramesRef.current) {
+    initialFramesRef.current = generateSampleFrames();
+  }
+
+  const [frames, setFrames] = useState<FrameTemplate[]>(() => initialFramesRef.current!);
   const [boxesMode, setBoxesMode] = useState<'color' | 'bw'>('color');
-  const [selectedFrame, setSelectedFrame] = useState<FrameTemplate | null>(() => {
-    const initialFrames = generateSampleFrames();
-    return initialFrames[0] || null;
-  });
-  const [hole, setHole] = useState<HoleBoundingBox>(() => {
-    const initialFrames = generateSampleFrames();
-    return initialFrames[0]?.hole || { x: 0, y: 0, width: 1920, height: 1080 };
-  });
+  const [selectedFrame, setSelectedFrame] = useState<FrameTemplate | null>(
+    () => initialFramesRef.current![0] || null
+  );
+  const [hole, setHole] = useState<HoleBoundingBox>(
+    () => initialFramesRef.current![0]?.hole || { x: 0, y: 0, width: 1920, height: 1080 }
+  );
   const [isDetectingHole, setIsDetectingHole] = useState(false);
 
   const [photos, setPhotos] = useState<UserPhoto[]>([]);
@@ -61,9 +64,12 @@ export default function App() {
     status: 'idle',
   });
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isUploadingPhotos, setIsUploadingPhotos] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [zipBlob, setZipBlob] = useState<Blob | null>(null);
   const [autoFitOnUpload, setAutoFitOnUpload] = useState<boolean>(true);
   const [fitToastMessage, setFitToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Export File Naming Settings
   const [namingSettings, setNamingSettings] = useState<ExportNamingSettings>({
@@ -75,9 +81,13 @@ export default function App() {
 
   const showFitToast = useCallback((msg: string) => {
     setFitToastMessage(msg);
-    setTimeout(() => {
-      setFitToastMessage((curr) => (curr === msg ? null : curr));
-    }, 3500);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setFitToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3800);
   }, []);
 
   // Automatically fit photo to frame hole
@@ -104,13 +114,16 @@ export default function App() {
   // Handle PNG/Image Frame Template Selection & Hole Auto-Detection
   const handleSelectFrame = useCallback(async (frame: FrameTemplate) => {
     setSelectedFrame(frame);
+    if (frame.boxesMode) {
+      setBoxesMode(frame.boxesMode);
+    }
     setIsDetectingHole(true);
 
     try {
       const detection = await detectTransparentHole(frame.imageUrl);
       setHole(detection.hole);
       if (detection.hasSolidCutout) {
-        frame.hasSolidCutout = true;
+        setSelectedFrame((curr) => (curr?.id === frame.id ? { ...curr, hasSolidCutout: true } : curr));
       }
     } catch (err) {
       console.error('Hole detection failed, using pre-configured hole:', err);
@@ -154,16 +167,18 @@ export default function App() {
     [showFitToast]
   );
 
-  // Handle Custom Frame Upload (Supports PNG, JPG, WebP, and iPhone HEIC/HEIF)
+  // Handle Custom Frame Upload (Supports PNG, JPG, WebP, HEIC/HEIF, and Camera RAW)
   const handleCustomFrameUpload = useCallback(async (file: File) => {
-    if (!file.type.startsWith('image/') && !isHeicFile(file)) {
-      alert('Please upload an image file (PNG, JPG, WebP, or HEIC).');
+    if (!isSupportedImageFile(file)) {
+      showFitToast('⚠️ Please upload a valid image frame (PNG, JPG, WebP, HEIC, or RAW).');
       return;
     }
 
     setIsDetectingHole(true);
     try {
-      if (isHeicFile(file)) {
+      if (isRawFile(file)) {
+        showFitToast(`📸 Extracting RAW frame preview "${file.name}"...`);
+      } else if (isHeicFile(file)) {
         showFitToast(`Converting iPhone HEIC frame "${file.name}"...`);
       }
       const dataUrl = await readFileToDataUrl(file);
@@ -180,8 +195,8 @@ export default function App() {
             category: 'Modern',
             imageUrl: dataUrl,
             hole: detection.hole,
-            canvasWidth: img.width,
-            canvasHeight: img.height,
+            canvasWidth: img.naturalWidth || img.width,
+            canvasHeight: img.naturalHeight || img.height,
             isCustom: true,
             hasSolidCutout: detection.hasSolidCutout,
           };
@@ -202,15 +217,20 @@ export default function App() {
           }
         } catch (err) {
           console.error('Error auto-detecting hole for custom upload:', err);
+          showFitToast(`⚠️ Could not analyze frame "${file.name}".`);
         } finally {
           setIsDetectingHole(false);
         }
+      };
+      img.onerror = () => {
+        setIsDetectingHole(false);
+        showFitToast(`⚠️ Could not decode custom frame "${file.name}".`);
       };
       img.src = dataUrl;
     } catch (err: any) {
       console.error('Error loading custom frame:', err);
       setIsDetectingHole(false);
-      alert(`Could not load custom frame "${file.name}": ${err.message || 'Error reading image'}`);
+      showFitToast(`⚠️ Could not load custom frame "${file.name}": ${err.message || 'Error reading image'}`);
     }
   }, [autoFitOnUpload, showFitToast]);
 
@@ -262,61 +282,96 @@ export default function App() {
     }
   }, [selectedFrame]);
 
-  // Handle Photo Uploads (Supports PNG, JPG, WebP, and iPhone HEIC/HEIF up to 150 limit)
+  // Handle Photo Uploads (Supports PNG, JPG, WebP, HEIC/HEIF, and Camera RAW up to 150 limit)
   const handleUploadPhotos = useCallback(
     async (files: FileList | File[]) => {
-      const newFiles = Array.from(files);
+      const incoming = Array.from(files);
+      const validFiles = incoming.filter((f) => isSupportedImageFile(f));
+      const skippedUnsupported = incoming.length - validFiles.length;
+
       const remainingSlots = MAX_PHOTOS - photos.length;
 
       if (remainingSlots <= 0) {
-        alert(`You have reached the maximum batch limit of ${MAX_PHOTOS} photos.`);
+        showFitToast(`⚠️ Maximum batch limit of ${MAX_PHOTOS} photos reached.`);
         return;
       }
 
-      const filesToProcess = newFiles.slice(0, remainingSlots);
-
-      for (const file of filesToProcess) {
-        try {
-          const isRaw = isRawFile(file);
-          const rawFormatName = isRaw ? getRawFormatLabel(file.name) : undefined;
-
-          if (isRaw) {
-            showFitToast(`📸 Extracting full-resolution RAW photo from ${rawFormatName} ("${file.name}")...`);
-          } else if (isHeicFile(file)) {
-            showFitToast(`Converting iPhone HEIC photo "${file.name}"...`);
-          }
-
-          const dataUrl = await readFileToDataUrl(file);
-          const newPhoto: UserPhoto = {
-            id: `photo_${Date.now()}_${Math.random()}`,
-            name: file.name,
-            size: file.size,
-            dataUrl,
-            file,
-            status: 'queued',
-            isRaw,
-            rawFormatName,
-          };
-
-          setPhotos((prev) => {
-            if (prev.length >= MAX_PHOTOS) return prev;
-            return [...prev, newPhoto];
-          });
-        } catch (err: any) {
-          console.error('Failed to read photo:', err);
-          showFitToast(`⚠️ Error loading ${file.name}: ${err.message || 'Image loading error'}`);
+      if (validFiles.length === 0) {
+        if (skippedUnsupported > 0) {
+          const msg = 'Unsupported file type. Upload PNG, JPG, WebP, HEIC, or Camera RAW.';
+          setUploadError(msg);
+          showFitToast(`⚠️ ${msg}`);
         }
+        return;
       }
 
-      // Automatically reset scale & offset so the newly uploaded photo fits into the frame window
-      if (autoFitOnUpload) {
-        setSettings((prev) => ({
-          ...prev,
-          scale: 1.0,
-          offsetX: 0,
-          offsetY: 0,
-        }));
-        showFitToast('⚡ Uploaded photo automatically fitted to frame cutout window!');
+      const filesToProcess = validFiles.slice(0, remainingSlots);
+      const startIndexForNew = photos.length;
+      let loadedCount = 0;
+      let lastErrorMsg: string | null = null;
+
+      setIsUploadingPhotos(true);
+      setUploadError(null);
+
+      try {
+        for (const file of filesToProcess) {
+          try {
+            const isRaw = isRawFile(file);
+            const rawFormatName = isRaw ? getRawFormatLabel(file.name) : undefined;
+
+            if (isRaw) {
+              showFitToast(`📸 Extracting full-resolution RAW photo from ${rawFormatName} ("${file.name}")...`);
+            } else if (isHeicFile(file)) {
+              showFitToast(`Converting iPhone HEIC photo "${file.name}"...`);
+            }
+
+            const dataUrl = await readFileToDataUrl(file);
+            const newPhoto: UserPhoto = {
+              id: `photo_${Date.now()}_${Math.random()}`,
+              name: file.name,
+              size: file.size,
+              dataUrl,
+              file,
+              status: 'queued',
+              isRaw,
+              rawFormatName,
+            };
+
+            loadedCount += 1;
+            const selectThisNewPhoto = loadedCount === 1;
+            setPhotos((prev) => {
+              if (prev.length >= MAX_PHOTOS) return prev;
+              return [...prev, newPhoto];
+            });
+            if (selectThisNewPhoto) {
+              setSelectedPhotoIndex(startIndexForNew);
+            }
+          } catch (err: any) {
+            console.error('Failed to read photo:', err);
+            lastErrorMsg = `Error loading ${file.name}: ${err.message || 'Image loading error'}`;
+            setUploadError(lastErrorMsg);
+            showFitToast(`⚠️ ${lastErrorMsg}`);
+          }
+        }
+
+        // Automatically reset scale & offset if at least one photo loaded successfully
+        if (loadedCount > 0 && autoFitOnUpload) {
+          setSettings((prev) => ({
+            ...prev,
+            scale: 1.0,
+            offsetX: 0,
+            offsetY: 0,
+          }));
+          if (!lastErrorMsg) {
+            showFitToast(
+              skippedUnsupported > 0
+                ? `⚡ Loaded ${loadedCount} photo(s) & skipped ${skippedUnsupported} unsupported file(s).`
+                : `⚡ Loaded ${loadedCount} photo(s) & auto-fitted to frame cutout!`
+            );
+          }
+        }
+      } finally {
+        setIsUploadingPhotos(false);
       }
     },
     [photos.length, MAX_PHOTOS, autoFitOnUpload, showFitToast]
@@ -326,22 +381,39 @@ export default function App() {
   const handlePopulateSamplePhotos = useCallback(
     (targetCount: number) => {
       const needed = Math.min(targetCount, MAX_PHOTOS - photos.length);
-      if (needed <= 0) return;
+      if (needed <= 0) {
+        showFitToast(`⚠️ Queue is already at the ${MAX_PHOTOS}-photo limit.`);
+        return;
+      }
 
+      const startIndex = photos.length;
       const generated = generateSamplePhotos(needed);
       setPhotos((prev) => [...prev, ...generated]);
+      if (startIndex === 0 && generated.length > 0) {
+        setSelectedPhotoIndex(0);
+      }
+      setUploadError(null);
+      showFitToast(`⚡ Added ${generated.length} sample photos to the queue!`);
     },
-    [photos.length, MAX_PHOTOS]
+    [photos.length, MAX_PHOTOS, showFitToast]
   );
 
-  // Remove Photo from Queue
-  const handleRemovePhoto = useCallback((id: string) => {
-    setPhotos((prev) => {
-      const filtered = prev.filter((p) => p.id !== id);
-      return filtered;
-    });
-    setSelectedPhotoIndex((curr) => Math.max(0, curr - 1));
-  }, []);
+  // Remove Photo from Queue (preserve accurate selected index)
+  const handleRemovePhoto = useCallback(
+    (id: string) => {
+      const removedIndex = photos.findIndex((p) => p.id === id);
+      if (removedIndex === -1) return;
+      const newLength = photos.length - 1;
+      setPhotos((prev) => prev.filter((p) => p.id !== id));
+      setSelectedPhotoIndex((curr) => {
+        if (newLength <= 0) return 0;
+        if (removedIndex < curr) return curr - 1;
+        if (curr >= newLength) return newLength - 1;
+        return curr;
+      });
+    },
+    [photos]
+  );
 
   // Rename Photo Custom Export Filename
   const handleRenamePhoto = useCallback((photoId: string, newName: string) => {
@@ -438,8 +510,13 @@ export default function App() {
 
   // Export custom presets to JSON
   const handleExportPresets = useCallback(() => {
-    exportPresetsToJson(customPresets);
-  }, [customPresets]);
+    const exported = exportPresetsToJson(customPresets);
+    if (!exported) {
+      showFitToast('No custom presets available to export. Create a custom preset first.');
+    } else {
+      showFitToast('Exported custom Lightroom presets to JSON.');
+    }
+  }, [customPresets, showFitToast]);
 
   // Live timer interval for batch progress
   useEffect(() => {
@@ -493,8 +570,7 @@ export default function App() {
               ? {
                   ...p,
                   status: 'completed',
-                  processedBlob: result.blob,
-                  processedDataUrl: result.dataUrl,
+                  processedDataUrl: result.thumbnailUrl,
                   customExportName: result.fileName,
                 }
               : p
@@ -504,7 +580,7 @@ export default function App() {
         showFitToast(`⚡ Exported "${result.fileName}" successfully!`);
       } catch (err: any) {
         console.error('Failed to export single photo:', err);
-        alert(`Failed to export photo: ${err.message || 'Unknown error'}`);
+        showFitToast(`⚠️ Failed to export photo: ${err.message || 'Unknown error'}`);
       } finally {
         setIsExportingSingle(false);
       }
@@ -531,48 +607,49 @@ export default function App() {
     });
 
     try {
-      const { zipBlob: generatedZip, processedPhotos } = await batchProcessPhotos(
-        photos,
-        selectedFrame.imageUrl,
-        hole,
-        settings,
-        (completedCount, currentName) => {
-          const now = Date.now();
-          const elapsed = now - startTime;
-          const remaining = photos.length - completedCount;
-          const avgMs = completedCount > 0 ? elapsed / completedCount : 0;
-          const estRemaining = remaining > 0 && completedCount > 0 ? remaining * avgMs : 0;
-          const pps = elapsed > 0 ? (completedCount / (elapsed / 1000)) : 0;
+      const { zipBlob: generatedZip, processedPhotos, successCount, errorCount } =
+        await batchProcessPhotos(
+          photos,
+          selectedFrame.imageUrl,
+          hole,
+          settings,
+          (completedCount, currentName) => {
+            const now = Date.now();
+            const elapsed = now - startTime;
+            const remaining = photos.length - completedCount;
+            const avgMs = completedCount > 0 ? elapsed / completedCount : 0;
+            const estRemaining = remaining > 0 && completedCount > 0 ? remaining * avgMs : 0;
+            const pps = elapsed > 0 ? completedCount / (elapsed / 1000) : 0;
 
-          setBatchProgress({
-            total: photos.length,
-            completed: completedCount,
-            currentItemName: currentName,
-            status: 'running',
-            startTime,
-            elapsedMs: elapsed,
-            estimatedRemainingMs: estRemaining,
-            averageMsPerItem: avgMs,
-            photosPerSecond: pps,
-          });
-        },
-        selectedFrame.canvasWidth,
-        selectedFrame.canvasHeight,
-        selectedFrame.hasSolidCutout,
-        namingSettings
-      );
+            setBatchProgress({
+              total: photos.length,
+              completed: completedCount,
+              currentItemName: currentName,
+              status: 'running',
+              startTime,
+              elapsedMs: elapsed,
+              estimatedRemainingMs: estRemaining,
+              averageMsPerItem: avgMs,
+              photosPerSecond: pps,
+            });
+          },
+          selectedFrame.canvasWidth,
+          selectedFrame.canvasHeight,
+          selectedFrame.hasSolidCutout,
+          namingSettings
+        );
 
       const endTime = Date.now();
       const totalTimeMs = endTime - startTime;
       const avgMs = photos.length > 0 ? totalTimeMs / photos.length : 0;
-      const pps = totalTimeMs > 0 ? (photos.length / (totalTimeMs / 1000)) : 0;
+      const pps = totalTimeMs > 0 ? photos.length / (totalTimeMs / 1000) : 0;
 
       setPhotos(processedPhotos);
       setZipBlob(generatedZip);
       setBatchProgress({
         total: photos.length,
         completed: photos.length,
-        status: 'completed',
+        status: errorCount > 0 && successCount === 0 ? 'error' : 'completed',
         startTime,
         elapsedMs: totalTimeMs,
         totalTimeMs,
@@ -580,13 +657,20 @@ export default function App() {
         photosPerSecond: pps,
         estimatedRemainingMs: 0,
       });
-    } catch (err) {
+
+      if (errorCount > 0) {
+        showFitToast(`⚠️ Batch finished: ${successCount} framed, ${errorCount} failed.`);
+      } else {
+        showFitToast(`⚡ Batch framed ${successCount} photo(s) — ZIP ready for download!`);
+      }
+    } catch (err: any) {
       console.error('Batch execution error:', err);
       setBatchProgress((prev) => ({ ...prev, status: 'error' }));
+      showFitToast(`⚠️ Batch processing error: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsProcessing(false);
     }
-  }, [selectedFrame, photos, hole, settings, namingSettings]);
+  }, [selectedFrame, photos, hole, settings, namingSettings, showFitToast]);
 
   // Download ZIP
   const handleDownloadZip = useCallback(() => {
@@ -608,17 +692,18 @@ export default function App() {
   const currentPhoto = photos[selectedPhotoIndex] || null;
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-[#0D0D10] text-zinc-100 font-sans overflow-hidden">
+    <div className="flex flex-col min-h-screen lg:h-screen w-full bg-[#0D0D10] text-zinc-100 font-sans overflow-y-auto lg:overflow-hidden">
       {/* Top Navigation & Stats Bar */}
       <Header
         photoCount={photos.length}
         maxPhotos={MAX_PHOTOS}
         isProcessing={isProcessing}
         onClearAllPhotos={handleClearAllPhotos}
+        onPopulateSamplePhotos={handlePopulateSamplePhotos}
       />
 
       {/* Main 3-Column Studio Dashboard */}
-      <div className="flex-1 flex flex-col lg:flex-row overflow-hidden relative">
+      <div className="flex-1 flex flex-col lg:flex-row lg:overflow-hidden relative">
         {/* Left Panel: Lightroom Sliders & Presets & Cutout Geometry */}
         <LeftPanel
           settings={settings}
@@ -640,6 +725,7 @@ export default function App() {
           onToggleAutoFitOnUpload={setAutoFitOnUpload}
           boxesMode={boxesMode}
           onToggleBoxesMode={handleToggleBoxesMode}
+          onNotify={showFitToast}
         />
 
         {/* Center Panel: Interactive Live Canvas Preview */}
@@ -660,6 +746,9 @@ export default function App() {
           onRenamePhoto={handleRenamePhoto}
           onExportSinglePhoto={handleExportSinglePhoto}
           isExportingSingle={isExportingSingle}
+          onPopulateSamplePhotos={handlePopulateSamplePhotos}
+          onUploadPhotos={handleUploadPhotos}
+          isUploadingPhotos={isUploadingPhotos}
         />
 
         {/* Right Panel: Template Manager & 150-Photo Queue & Batch Action */}
@@ -688,6 +777,9 @@ export default function App() {
           namingSettings={namingSettings}
           onChangeNamingSettings={setNamingSettings}
           onExportSinglePhoto={handleExportSinglePhoto}
+          onNotify={showFitToast}
+          isUploadingPhotos={isUploadingPhotos}
+          uploadError={uploadError}
         />
       </div>
 

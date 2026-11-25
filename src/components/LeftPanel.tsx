@@ -55,6 +55,7 @@ interface LeftPanelProps {
   onToggleAutoFitOnUpload?: (enabled: boolean) => void;
   boxesMode?: 'color' | 'bw';
   onToggleBoxesMode?: (mode: 'color' | 'bw') => void;
+  onNotify?: (message: string) => void;
 }
 
 export const LeftPanel: React.FC<LeftPanelProps> = ({
@@ -77,11 +78,13 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   onToggleAutoFitOnUpload,
   boxesMode = 'color',
   onToggleBoxesMode,
+  onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<'lightroom' | 'hole_geometry'>('lightroom');
   const [presetFilter, setPresetFilter] = useState<'all' | 'builtin' | 'custom'>('all');
   const [isHoleExpanded, setIsHoleExpanded] = useState(false);
   const [nudgeStep, setNudgeStep] = useState<number>(10);
+  const [pendingDeletePresetId, setPendingDeletePresetId] = useState<string | null>(null);
 
   // Preset Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -177,13 +180,16 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
         const imported = parseImportedPresetsJson(content);
         if (imported.length > 0) {
           onImportPresets(imported);
-          alert(`Successfully imported ${imported.length} custom preset(s)!`);
+          onNotify?.(`Successfully imported ${imported.length} custom preset(s)!`);
         } else {
-          alert('No valid presets found in this file.');
+          onNotify?.('No valid presets found in this file.');
         }
       } catch (err: any) {
-        alert(err.message || 'Failed to import preset file.');
+        onNotify?.(err.message || 'Failed to import preset file.');
       }
+    };
+    reader.onerror = () => {
+      onNotify?.('Failed to read preset JSON file.');
     };
     reader.readAsText(file);
 
@@ -208,7 +214,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
   })();
 
   return (
-    <div className="w-full lg:w-80 xl:w-96 bg-[#111115] border-r border-[#22222a] flex flex-col h-full overflow-hidden select-none">
+    <div className="w-full lg:w-80 xl:w-96 bg-[#111115] border-b lg:border-b-0 lg:border-r border-[#22222a] flex flex-col lg:h-full lg:overflow-hidden shrink-0 select-none">
       {/* Hidden File Input for Importing Presets */}
       <input
         ref={fileInputRef}
@@ -404,18 +410,33 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                               >
                                 <Edit2 className="w-3 h-3" />
                               </button>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (confirm(`Delete custom preset "${preset.name}"?`)) {
+                              {pendingDeletePresetId === preset.id ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
                                     onDeleteCustomPreset(preset.id);
-                                  }
-                                }}
-                                className="p-1 rounded text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition"
-                                title="Delete Custom Preset"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
+                                    setPendingDeletePresetId(null);
+                                  }}
+                                  onBlur={() => setPendingDeletePresetId(null)}
+                                  className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-600 hover:bg-rose-500 text-white transition"
+                                  title="Click again to confirm deletion"
+                                >
+                                  Delete?
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPendingDeletePresetId(preset.id);
+                                  }}
+                                  className="p-1 rounded text-zinc-400 hover:text-rose-400 hover:bg-rose-500/10 transition"
+                                  title="Delete Custom Preset"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1046,8 +1067,11 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                     <label className="text-[10px] text-zinc-400 font-mono">X Offset</label>
                     <input
                       type="number"
-                      value={hole.x}
-                      onChange={(e) => onChangeHole({ ...hole, x: Number(e.target.value) })}
+                      min={0}
+                      value={Math.round(hole.x)}
+                      onChange={(e) =>
+                        onChangeHole({ ...hole, x: Math.max(0, Number(e.target.value) || 0) })
+                      }
                       className="w-full bg-[#111116] border border-zinc-700/80 rounded px-2 py-1 text-xs font-mono text-indigo-200"
                     />
                   </div>
@@ -1055,8 +1079,11 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                     <label className="text-[10px] text-zinc-400 font-mono">Y Offset</label>
                     <input
                       type="number"
-                      value={hole.y}
-                      onChange={(e) => onChangeHole({ ...hole, y: Number(e.target.value) })}
+                      min={0}
+                      value={Math.round(hole.y)}
+                      onChange={(e) =>
+                        onChangeHole({ ...hole, y: Math.max(0, Number(e.target.value) || 0) })
+                      }
                       className="w-full bg-[#111116] border border-zinc-700/80 rounded px-2 py-1 text-xs font-mono text-indigo-200"
                     />
                   </div>
@@ -1064,8 +1091,11 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                     <label className="text-[10px] text-zinc-400 font-mono">Width (W)</label>
                     <input
                       type="number"
-                      value={hole.width}
-                      onChange={(e) => onChangeHole({ ...hole, width: Number(e.target.value) })}
+                      min={1}
+                      value={Math.round(hole.width)}
+                      onChange={(e) =>
+                        onChangeHole({ ...hole, width: Math.max(1, Number(e.target.value) || 1) })
+                      }
                       className="w-full bg-[#111116] border border-zinc-700/80 rounded px-2 py-1 text-xs font-mono text-indigo-200"
                     />
                   </div>
@@ -1073,8 +1103,11 @@ export const LeftPanel: React.FC<LeftPanelProps> = ({
                     <label className="text-[10px] text-zinc-400 font-mono">Height (H)</label>
                     <input
                       type="number"
-                      value={hole.height}
-                      onChange={(e) => onChangeHole({ ...hole, height: Number(e.target.value) })}
+                      min={1}
+                      value={Math.round(hole.height)}
+                      onChange={(e) =>
+                        onChangeHole({ ...hole, height: Math.max(1, Number(e.target.value) || 1) })
+                      }
                       className="w-full bg-[#111116] border border-zinc-700/80 rounded px-2 py-1 text-xs font-mono text-indigo-200"
                     />
                   </div>
