@@ -398,7 +398,7 @@ async function startServer() {
 
   // API Health Check
   app.get("/api/health", (req, res) => {
-    res.json({ status: "ok", app: "AutoFrame Studio Pro API" });
+    res.json({ status: "ok", app: "OSC AutoFraming Studio API" });
   });
 
   // API: Convert HEIC / HEIF / non-native image to JPEG
@@ -746,7 +746,7 @@ async function startServer() {
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`AutoFrame Studio Pro running on http://0.0.0.0:${PORT}`);
+    console.log(`OSC AutoFraming Studio running on http://0.0.0.0:${PORT}`);
   });
 }
 

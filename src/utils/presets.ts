@@ -202,7 +202,7 @@ export function exportPresetsToJson(presets: Preset[]): boolean {
   }
 
   const exportData = {
-    app: 'OSC AutoFrame Studio',
+    app: 'OSC AutoFraming Studio',
     version: '1.0',
     exportedAt: new Date().toISOString(),
     presets: customPresets,

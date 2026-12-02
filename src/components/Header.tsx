@@ -28,7 +28,7 @@ export const Header: React.FC<HeaderProps> = ({
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-lg font-bold text-white tracking-wide">
-              OSC <span className="text-indigo-400">AutoFrame Studio</span>
+              OSC <span className="text-indigo-400">AutoFraming Studio</span>
             </h1>
             <span className="bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 text-[10px] font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider">
               150-Batch Engine
